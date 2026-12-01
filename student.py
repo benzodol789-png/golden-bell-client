@@ -1227,7 +1227,7 @@ def open_check_popup(data=None):
 
     tk.Label(popup, text="🔔", font=("Segoe UI Emoji", 44), bg=C["bg"],
              fg=C["gold"]).pack(pady=(24, 0))
-    tk.Label(popup, text="ถึงเวลาเช็คชื่อแล้ว!", font=("Segoe UI", 20, "bold"),
+    tk.Label(popup, text="หายจากหน้างาน เกินกำหนด", font=("Segoe UI", 20, "bold"),
              bg=C["bg"], fg=C["gold_light"]).pack(pady=(4, 2))
     tk.Label(popup, text=f"คุณ {state['name']} กรุณายืนยันการเข้างาน",
              font=F_NORMAL, bg=C["bg"], fg=C["text"]).pack()
