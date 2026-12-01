@@ -664,6 +664,18 @@ def enter_selected_room():
     sio.emit("join_room_admin", room_tree.item(sel[0], "values")[0])
 
 
+def enter_room_on_double_click(event):
+    if room_tree.identify_region(event.x, event.y) not in ("cell", "tree"):
+        return
+    row = room_tree.identify_row(event.y)
+    if not row:
+        return
+    room_tree.selection_set(row)
+    room_tree.focus(row)
+    enter_selected_room()
+    return "break"
+
+
 def delete_selected_room():
     if not require_connection():
         return
@@ -1250,6 +1262,7 @@ def export_history_zip(records):
                 pass
 
 
+room_tree.bind("<Double-1>", enter_room_on_double_click)
 member_tree.bind("<Double-1>", lambda e: check_selected())
 new_room_entry.bind("<Return>", lambda e: create_room())
 
