@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
+import checkin_countdown
 
 
 CLIENT_ROOT = Path(__file__).resolve().parents[1]
@@ -62,6 +63,7 @@ class EmployeeReminderTests(unittest.TestCase):
         self.stop_alert = Mock()
         self.ns = {
             "root": self.root, "tk": self.tk, "math": math, "time": self.clock,
+            "checkin_countdown": checkin_countdown, "checkin_clock": checkin_countdown.ServerClock(),
             "state": self.state, "checkin_state": self.checkin_state,
             "autojoin": self.autojoin, "status_info": self.status_info,
             "play_checkin_alert": self.play_checkin, "stop_checkin_alert": self.stop_checkin,

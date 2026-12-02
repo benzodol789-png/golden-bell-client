@@ -17,6 +17,7 @@ import theme    # 🎨 ระบบธีม มืด/สว่าง
 import tray     # 🖥️ ไอคอนถาด + เปิดเองตอนเปิดเครื่อง + กันเปิดซ้อน
 import updater  # 🔄 ระบบอัพเดทโปรแกรมจาก GitHub Releases
 import startup_policy  # วันหยุดข้ามเฉพาะการเปิดอัตโนมัติ ยังเปิดเองได้เสมอ
+import checkin_countdown
 
 APP_NAME = "กระดิ่งทอง มรณะ"
 
@@ -675,6 +676,8 @@ my_dots = tk.Canvas(my_box, width=360, height=66, bg=C["bg"], highlightthickness
 my_dots.pack()
 my_note = tk.Label(my_box, text="", font=F_BOLD, bg=C["bg"], fg=C["muted"])
 my_note.pack()
+my_timer = tk.Label(my_box, text="", font=F_SMALL, bg=C["bg"], fg=C["muted"], wraplength=520)
+my_timer.pack(pady=(3, 0))
 
 member_card = RoundedCard(room_view, 720, 300)  # กว้างกว่าการ์ดอื่น — ตารางนี้มี 5 คอลัมน์
 member_card.pack(fill="both", expand=True, padx=20, pady=8)  # ยืด-หดตามหน้าต่าง
@@ -739,6 +742,72 @@ def show_room(room):
 # แยกป้ายครั้งแรก/เตือนซ้ำด้วย alert_id ของเซิร์ฟเวอร์ เพื่อกันเด้งซ้ำเมื่อเน็ตหลุด
 checkin_state = {"win": None, "img": None, "alert": None,
                  "acked": None, "cleared": None, "seen": {}}
+checkin_clock = checkin_countdown.ServerClock()
+checkin_timer = checkin_countdown.CheckinCountdown(checkin_clock)
+checkin_sync = {"generation": 0, "busy": False, "next_at": 0.0}
+
+
+def render_checkin_timer():
+    view = checkin_timer.view(time.monotonic())
+    color = C["gold_light"] if view["phase"] == "running" else C["muted"]
+    my_timer.config(text=checkin_countdown.label(view), fg=color)
+
+
+def checkin_connection_changed(connected):
+    checkin_sync.update(generation=checkin_sync["generation"] + 1, busy=False, next_at=0.0)
+    checkin_clock.reset()
+    if not connected:
+        checkin_timer.disconnect()
+    render_checkin_timer()
+
+
+def sync_checkin_clock():
+    """Measure a small authenticated clock RPC; no attendance action is sent."""
+    generation = checkin_sync["generation"]
+    checkin_sync.update(busy=True, next_at=time.monotonic() + 60)
+
+    def worker():
+        sent = time.monotonic()
+        answer = None
+        try:
+            answer = sio.call("checkin_clock_sync", timeout=3)
+        except Exception:
+            pass  # Old servers remain usable without a clock-sync RPC.
+        received = time.monotonic()
+
+        def apply():
+            if generation != checkin_sync["generation"]:
+                return
+            checkin_sync["busy"] = False
+            if state["connected"] and isinstance(answer, dict):
+                checkin_clock.sample(answer.get("server_now"), sent, received)
+                render_checkin_timer()
+        try:
+            root.after(0, apply)
+        except (RuntimeError, tk.TclError):
+            pass  # The application may have closed during the bounded request.
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def tick_checkin_timer():
+    render_checkin_timer()
+    if (state["connected"] and not checkin_sync["busy"]
+            and time.monotonic() >= checkin_sync["next_at"]):
+        sync_checkin_clock()
+    root.after(1000, tick_checkin_timer)
+
+
+@sio.on("checkin_timer")
+def on_checkin_timer(data):
+    received = time.monotonic()  # Capture before Tk queueing, not when the label draws.
+    generation = checkin_sync["generation"]
+    payload = dict(data) if isinstance(data, dict) else {}
+
+    def apply():
+        if state["connected"] and generation == checkin_sync["generation"]:
+            if checkin_timer.accept(payload, received):
+                render_checkin_timer()
+    root.after(0, apply)
 
 
 def _checkin_alert_key(alert):
@@ -766,7 +835,7 @@ def close_checkin_popup(clear_alert=False, acked=False):
             pass
 
 
-def show_checkin_popup(alert):
+def show_checkin_popup(alert, received_at=None):
     rnd = alert.get("round") or 1
     key = _checkin_alert_key(alert)
     if key in checkin_state["seen"] or checkin_state["acked"] == key:
@@ -842,8 +911,8 @@ def show_checkin_popup(alert):
     if away:
         note = f"ตอนนี้คุณ{alert.get('activity') or 'ไม่อยู่ที่นั่ง'} — กลับมาแล้วรีบไปเช็คชื่อนะ"
     title = "เตือนอีกครั้ง" if alert.get("reminder") else "ถึงเวลาเช็คชื่อ"
-    remaining = alert.get("remaining")
-    deadline = time.monotonic() + max(0, float(remaining)) if isinstance(remaining, (int, float)) else None
+    received_at = time.monotonic() if received_at is None else received_at
+    deadline = checkin_countdown.local_deadline(alert, received_at, checkin_clock, time.monotonic())
 
     def tick():
         if checkin_state["win"] is not win or not win.winfo_exists():
@@ -869,7 +938,8 @@ def show_checkin_popup(alert):
 
 @sio.on("checkin_alert")
 def on_checkin_alert(data):
-    root.after(0, show_checkin_popup, data if isinstance(data, dict) else {})
+    received = time.monotonic()
+    root.after(0, show_checkin_popup, dict(data) if isinstance(data, dict) else {}, received)
 
 
 @sio.on("do_update")
@@ -1732,6 +1802,7 @@ def on_error(data):
 def disconnect():
     def _apply():
         state["connected"] = False
+        checkin_connection_changed(False)
         conn_label.config(text="⚠️ หลุดการเชื่อมต่อ กำลังต่อใหม่...")
         update_tray()
     root.after(0, _apply)
@@ -1753,6 +1824,7 @@ def connect_error(data):
 def connect():
     def _apply():
         state["connected"] = True
+        checkin_connection_changed(True)
         conn_label.config(text="✅ เชื่อมต่อเซิร์ฟเวอร์แล้ว")
         update_tray()
     root.after(0, _apply)
@@ -1949,6 +2021,7 @@ if START_HIDDEN:
         # เข้าห้องเดิมไม่ได้ภายในเวลาที่ควร (ห้องถูกลบ / เน็ตยังไม่มา) — โชว์หน้าต่างให้เลือกเอง
         root.after(45000, lambda: state["room"] or show_window())
 
+root.after(1000, tick_checkin_timer)
 root.mainloop()
 
 tray_icon.stop()
