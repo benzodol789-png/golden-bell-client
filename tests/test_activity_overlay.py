@@ -89,18 +89,19 @@ class ActivityOverlayTests(unittest.TestCase):
                                 call.kwargs["fill"] not in (foreground.kwargs["fill"], activity_overlay.TRANSPARENT)
                                 for call in calls[:-1]))
 
-    def test_amber_starts_at_visual_ninety_but_red_waits_for_real_overdue(self):
+    def test_red_starts_at_visual_ninety_without_changing_real_overdue(self):
         for elapsed, text, color in ((264.999, "01:31", activity_overlay.NORMAL_COLOR),
-                                     (265, "01:30", activity_overlay.WARNING_COLOR),
-                                     (355, "00:00", activity_overlay.WARNING_COLOR),
-                                     (360, "00:00", activity_overlay.WARNING_COLOR),
-                                     (360.001, "00:00", activity_overlay.OVERDUE_COLOR)):
+                                     (265, "01:30", "#FF535E"),
+                                     (355, "00:00", "#FF535E"),
+                                     (360, "00:00", "#FF535E"),
+                                     (360.001, "00:00", "#FF535E")):
             with self.subTest(elapsed=elapsed):
                 self.now = 200 + elapsed
                 self.clock.sample(1000 + elapsed, self.now, self.now)
                 self.hud.receive(payload(elapsed), self.now)
                 self.assertEqual(self.hud.display_text, text)
                 self.assertEqual(self.hud.counter.create_polygon.call_args.kwargs["fill"], color)
+                self.assertEqual(self.model.view(self.now)["over"], elapsed > 360)
 
     def test_native_style_failure_keeps_hud_hidden_and_tick_reschedules(self):
         self.native.configure.return_value = False

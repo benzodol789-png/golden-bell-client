@@ -11,7 +11,7 @@ ALPHA = 0.38
 BACKGROUND = "#142238"
 TRANSPARENT = "#010203"
 NORMAL_COLOR = "#FFF3A3"
-WARNING_COLOR = "#FFC247"
+WARNING_COLOR = "#FF535E"
 OVERDUE_COLOR = "#FF535E"
 
 SEGMENTS = {"0": "abcdef", "1": "bc", "2": "abdeg", "3": "abcdg", "4": "bcfg",
