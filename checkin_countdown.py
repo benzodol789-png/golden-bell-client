@@ -19,12 +19,13 @@ class SourceScope:
         if not isinstance(payload, dict):
             return False
         key, stamp = payload.get("route_key"), payload.get("server_now")
-        if (not isinstance(key, str) or not key or len(key) > 1024 or key in self.retired
+        if (not isinstance(key, str) or not key or len(key) > 1024
                 or not number(stamp) or stamp <= 0 or stamp < self.updated_at):
             return False
         changed = key != self.key
         if changed and self.key is not None:
             self.retired.add(self.key)
+        self.retired.discard(key)
         self.key, self.updated_at = key, float(stamp)
         return changed
 
