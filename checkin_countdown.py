@@ -13,20 +13,40 @@ class SourceScope:
 
     def reset(self):
         self.key, self.updated_at = None, 0.0
+        self.pending, self.retired = [], set()
 
     def accept(self, payload):
         if not isinstance(payload, dict):
             return False
         key, stamp = payload.get("route_key"), payload.get("server_now")
-        if (not isinstance(key, str) or not key or len(key) > 1024
+        if (not isinstance(key, str) or not key or len(key) > 1024 or key in self.retired
                 or not number(stamp) or stamp <= 0 or stamp < self.updated_at):
             return False
         changed = key != self.key
+        if changed and self.key is not None:
+            self.retired.add(self.key)
         self.key, self.updated_at = key, float(stamp)
         return changed
 
     def allows(self, payload):
-        return isinstance(payload, dict) and (self.key is None or payload.get("route_key") == self.key)
+        return isinstance(payload, dict) and payload.get("route_key") == self.key
+
+    def dispatch(self, payload, callback):
+        """Called on Tk's thread; retain events that overtake their route event."""
+        if self.allows(payload):
+            callback()
+            return
+        key = payload.get("route_key") if isinstance(payload, dict) else None
+        if isinstance(key, str) and 0 < len(key) <= 1024 and key not in self.retired:
+            self.pending.append((key, callback))
+            self.pending = self.pending[-64:]
+
+    def flush(self):
+        ready = [callback for key, callback in self.pending if key == self.key]
+        self.pending = [(key, callback) for key, callback in self.pending
+                        if key != self.key and key not in self.retired]
+        for callback in ready:
+            callback()
 
 
 class ServerClock:

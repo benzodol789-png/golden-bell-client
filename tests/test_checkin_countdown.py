@@ -196,6 +196,31 @@ class SilentTimerUiTests(unittest.TestCase):
         self.assertEqual(self.timer.view(201)["phase"], "unavailable")
         self.assertEqual(self.timer.payload["server_now"], 1000)
 
+    def test_new_source_alert_can_overtake_context_on_initial_join_and_migration(self):
+        for index, key in enumerate(("online|1", "temporary|2")):
+            value = payload(route_key=key, server_now=1000 + index)
+            count = self.ns["show_checkin_popup"].call_count
+            self.ns["on_checkin_alert"](value)
+            self.ns["on_checkin_timer"](value)
+            self.drain()
+            self.assertEqual(self.ns["show_checkin_popup"].call_count, count)
+            self.ns["on_source_route_changed"]({"route_key": key, "server_now": 1000 + index})
+            self.drain()
+            self.assertEqual(self.ns["show_checkin_popup"].call_count, count + 1)
+            self.assertEqual(self.timer.payload["server_now"], 1000 + index)
+        self.ns["on_checkin_alert"](payload(route_key="online|1", server_now=1005))
+        self.drain()
+        self.assertEqual(self.ns["show_checkin_popup"].call_count, 2)
+        self.assertEqual(self.ns["source_scope"].pending, [])
+
+    def test_disconnect_drops_events_waiting_for_context(self):
+        self.ns["on_checkin_alert"](payload(route_key="online|1"))
+        self.drain()
+        self.ns["checkin_connection_changed"](False)
+        self.ns["on_source_route_changed"]({"route_key": "online|1", "server_now": 1001})
+        self.drain()
+        self.ns["show_checkin_popup"].assert_not_called()
+
     def test_old_green_row_cannot_complete_new_cycle_without_timer_identity(self):
         self.timer.accept(payload(), 200)
         self.ns["on_members_status"]({"room": "Room", "current_round": 1,

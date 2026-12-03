@@ -806,10 +806,11 @@ def on_checkin_timer(data):
     payload = dict(data) if isinstance(data, dict) else {}
 
     def apply():
-        if (state["connected"] and generation == checkin_sync["generation"]
-                and source_scope.allows(payload)):
+        def update():
             if checkin_timer.accept(payload, received):
                 render_checkin_timer()
+        if state["connected"] and generation == checkin_sync["generation"]:
+            source_scope.dispatch(payload, update)
     root.after(0, apply)
 
 
@@ -945,9 +946,8 @@ def on_checkin_alert(data):
     generation = checkin_sync["generation"]
     payload = dict(data) if isinstance(data, dict) else {}
     def apply():
-        if (state["connected"] and generation == checkin_sync["generation"]
-                and source_scope.allows(payload)):
-            show_checkin_popup(payload, received)
+        if state["connected"] and generation == checkin_sync["generation"]:
+            source_scope.dispatch(payload, lambda: show_checkin_popup(payload, received))
     root.after(0, apply)
 
 
@@ -966,6 +966,7 @@ def on_source_route_changed(data):
         break_state.update(acked=None, key=None)
         checkin_timer.reset()
         render_checkin_timer()
+        source_scope.flush()
     root.after(0, apply)
 
 
@@ -983,12 +984,13 @@ def on_checkin_alert_clear(data=None):
     payload = dict(data) if isinstance(data, dict) else {}
     generation = checkin_sync["generation"]
     def apply():
-        if (not state["connected"] or generation != checkin_sync["generation"]
-                or not source_scope.allows(payload)):
+        if not state["connected"] or generation != checkin_sync["generation"]:
             return
-        rnd = payload.get("round") or (checkin_state.get("alert") or {}).get("round")
-        if rnd:
-            checkin_state["cleared"] = {"round": rnd, "at": time.time()}
+        def update():
+            rnd = payload.get("round") or (checkin_state.get("alert") or {}).get("round")
+            if rnd:
+                checkin_state["cleared"] = {"round": rnd, "at": time.time()}
+        source_scope.dispatch(payload, update)
     root.after(0, apply)
 
 
@@ -1155,9 +1157,8 @@ def on_break_warning(data):
     generation = checkin_sync["generation"]
     payload = dict(data) if isinstance(data, dict) else {}
     def apply():
-        if (state["connected"] and generation == checkin_sync["generation"]
-                and source_scope.allows(payload)):
-            show_break_popup(payload)
+        if state["connected"] and generation == checkin_sync["generation"]:
+            source_scope.dispatch(payload, lambda: show_break_popup(payload))
     root.after(0, apply)
 
 
@@ -1167,11 +1168,12 @@ def on_break_warning_clear(data=None):
     generation = checkin_sync["generation"]
     payload = dict(data) if isinstance(data, dict) else {}
     def _apply():
-        if (not state["connected"] or generation != checkin_sync["generation"]
-                or not source_scope.allows(payload)):
+        if not state["connected"] or generation != checkin_sync["generation"]:
             return
-        break_state["acked"] = None
-        close_break_popup()
+        def update():
+            break_state["acked"] = None
+            close_break_popup()
+        source_scope.dispatch(payload, update)
     root.after(0, _apply)
 
 
