@@ -744,6 +744,7 @@ checkin_state = {"win": None, "img": None, "alert": None,
                  "acked": None, "cleared": None, "seen": {}}
 checkin_clock = checkin_countdown.ServerClock()
 checkin_timer = checkin_countdown.CheckinCountdown(checkin_clock)
+source_scope = checkin_countdown.SourceScope()
 checkin_sync = {"generation": 0, "busy": False, "next_at": 0.0}
 
 
@@ -755,6 +756,7 @@ def render_checkin_timer():
 
 def checkin_connection_changed(connected):
     checkin_sync.update(generation=checkin_sync["generation"] + 1, busy=False, next_at=0.0)
+    source_scope.reset()
     checkin_clock.reset()
     if not connected:
         checkin_timer.disconnect()
@@ -804,7 +806,8 @@ def on_checkin_timer(data):
     payload = dict(data) if isinstance(data, dict) else {}
 
     def apply():
-        if state["connected"] and generation == checkin_sync["generation"]:
+        if (state["connected"] and generation == checkin_sync["generation"]
+                and source_scope.allows(payload)):
             if checkin_timer.accept(payload, received):
                 render_checkin_timer()
     root.after(0, apply)
@@ -939,7 +942,31 @@ def show_checkin_popup(alert, received_at=None):
 @sio.on("checkin_alert")
 def on_checkin_alert(data):
     received = time.monotonic()
-    root.after(0, show_checkin_popup, dict(data) if isinstance(data, dict) else {}, received)
+    generation = checkin_sync["generation"]
+    payload = dict(data) if isinstance(data, dict) else {}
+    def apply():
+        if (state["connected"] and generation == checkin_sync["generation"]
+                and source_scope.allows(payload)):
+            show_checkin_popup(payload, received)
+    root.after(0, apply)
+
+
+@sio.on("source_route_changed")
+def on_source_route_changed(data):
+    generation = checkin_sync["generation"]
+    payload = dict(data) if isinstance(data, dict) else {}
+    def apply():
+        if not state["connected"] or generation != checkin_sync["generation"]:
+            return
+        if not source_scope.accept(payload):
+            return
+        close_checkin_popup(clear_alert=True)
+        checkin_state.update(cleared=None, seen={})
+        close_break_popup()
+        break_state.update(acked=None, key=None)
+        checkin_timer.reset()
+        render_checkin_timer()
+    root.after(0, apply)
 
 
 @sio.on("do_update")
@@ -953,11 +980,16 @@ def on_checkin_alert_clear(data=None):
     """เช็คชื่อเรียบร้อยแล้ว — ไม่ต้องทำอะไรกับหน้าจอ
     เพราะกว่าจะไปกดเช็คชื่อได้ เขาต้องปิดป้ายไปก่อนอยู่แล้ว
     แค่จำรอบไว้เฉยๆ กันข้อมูลที่แกว่งกลับมาทำให้เด้งซ้ำ"""
-    rnd = (data or {}).get("round") if isinstance(data, dict) else None
-    if rnd is None:
-        rnd = (checkin_state.get("alert") or {}).get("round")
-    if rnd:
-        checkin_state["cleared"] = {"round": rnd, "at": time.time()}
+    payload = dict(data) if isinstance(data, dict) else {}
+    generation = checkin_sync["generation"]
+    def apply():
+        if (not state["connected"] or generation != checkin_sync["generation"]
+                or not source_scope.allows(payload)):
+            return
+        rnd = payload.get("round") or (checkin_state.get("alert") or {}).get("round")
+        if rnd:
+            checkin_state["cleared"] = {"round": rnd, "at": time.time()}
+    root.after(0, apply)
 
 
 # ========== ⏰ ป้ายเตือน "ใกล้หมดเวลาออกไปข้างนอก" ==========
@@ -1120,13 +1152,24 @@ def show_break_popup(alert):
 
 @sio.on("break_warning")
 def on_break_warning(data):
-    root.after(0, show_break_popup, data if isinstance(data, dict) else {})
+    generation = checkin_sync["generation"]
+    payload = dict(data) if isinstance(data, dict) else {}
+    def apply():
+        if (state["connected"] and generation == checkin_sync["generation"]
+                and source_scope.allows(payload)):
+            show_break_popup(payload)
+    root.after(0, apply)
 
 
 @sio.on("break_warning_clear")
 def on_break_warning_clear(data=None):
     # กลับที่นั่งแล้ว (หรือเปลี่ยนกิจกรรม) — เก็บป้ายให้เอง และพร้อมเตือนรอบใหม่ได้อีก
+    generation = checkin_sync["generation"]
+    payload = dict(data) if isinstance(data, dict) else {}
     def _apply():
+        if (not state["connected"] or generation != checkin_sync["generation"]
+                or not source_scope.allows(payload)):
+            return
         break_state["acked"] = None
         close_break_popup()
     root.after(0, _apply)

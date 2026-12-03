@@ -6,6 +6,29 @@ def number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+class SourceScope:
+    """Keep automatic popup/countdown events inside one server-selected source."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.key, self.updated_at = None, 0.0
+
+    def accept(self, payload):
+        if not isinstance(payload, dict):
+            return False
+        key, stamp = payload.get("route_key"), payload.get("server_now")
+        if (not isinstance(key, str) or not key or len(key) > 1024
+                or not number(stamp) or stamp <= 0 or stamp < self.updated_at):
+            return False
+        changed = key != self.key
+        self.key, self.updated_at = key, float(stamp)
+        return changed
+
+    def allows(self, payload):
+        return isinstance(payload, dict) and (self.key is None or payload.get("route_key") == self.key)
+
+
 class ServerClock:
     """Estimate server Unix time minus local monotonic time from a bounded RTT."""
     def __init__(self):

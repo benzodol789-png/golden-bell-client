@@ -108,7 +108,8 @@ class SilentTimerUiTests(unittest.TestCase):
     def setUpClass(cls):
         path = Path(__file__).resolve().parents[1] / "student.py"
         names = {"render_checkin_timer", "on_checkin_timer", "on_checkin_alert", "on_members_status",
-                 "checkin_connection_changed", "tick_checkin_timer", "sync_checkin_clock"}
+                 "checkin_connection_changed", "tick_checkin_timer", "sync_checkin_clock",
+                 "on_source_route_changed", "on_break_warning", "on_break_warning_clear"}
         nodes = [node for node in ast.parse(path.read_text(encoding="utf-8-sig")).body
                  if isinstance(node, ast.FunctionDef) and node.name in names]
         for node in nodes:
@@ -126,6 +127,9 @@ class SilentTimerUiTests(unittest.TestCase):
         self.ns = {"root": self.root, "time": SimpleNamespace(monotonic=lambda: self.now),
             "state": self.state, "checkin_clock": self.clock, "checkin_timer": self.timer,
             "checkin_sync": {"generation": 1, "busy": False, "next_at": 999},
+            "source_scope": checkin_countdown.SourceScope(),
+            "checkin_state": {"cleared": None, "seen": {}}, "break_state": {"acked": None, "key": None},
+            "close_checkin_popup": Mock(), "close_break_popup": Mock(), "show_break_popup": Mock(),
             "checkin_countdown": checkin_countdown, "my_timer": Mock(),
             "C": {"gold_light": "gold", "muted": "gray"}, "show_checkin_popup": Mock(),
             "status_info": {"people": {}, "round": 1}, "member_tree": Mock(),
@@ -145,6 +149,43 @@ class SilentTimerUiTests(unittest.TestCase):
         self.assertIn("09:58", self.ns["my_timer"].config.call_args.kwargs["text"])
         self.ns["show_checkin_popup"].assert_not_called()
         self.ns["sio"].emit.assert_not_called()
+
+    def test_source_move_clears_only_automatic_ui_and_rejects_old_events(self):
+        self.ns["on_source_route_changed"]({"route_key": "online|1", "server_now": 1000})
+        self.drain()
+        self.ns["on_checkin_timer"](payload(route_key="online|1"))
+        self.drain()
+        self.ns["on_source_route_changed"]({"route_key": "temporary|2", "server_now": 1001})
+        self.drain()
+        self.assertIsNone(self.timer.payload)
+        self.assertEqual(self.ns["close_checkin_popup"].call_count, 2)
+        self.assertEqual(self.ns["close_break_popup"].call_count, 2)
+        for event in ("on_checkin_alert", "on_checkin_timer", "on_break_warning", "on_break_warning_clear"):
+            self.ns[event](payload(route_key="online|1", server_now=1002))
+        self.drain()
+        self.ns["show_checkin_popup"].assert_not_called()
+        self.ns["show_break_popup"].assert_not_called()
+        self.assertIsNone(self.timer.payload)
+        self.assertEqual(self.ns["close_break_popup"].call_count, 2)
+        self.ns["on_checkin_timer"](payload(route_key="temporary|2", server_now=1002))
+        self.drain()
+        self.assertIsNotNone(self.timer.payload)
+        self.ns["sio"].emit.assert_not_called()
+
+    def test_duplicate_stale_and_old_connection_route_events_do_not_clear_new_ui(self):
+        self.ns["on_source_route_changed"]({"route_key": "temporary|2", "server_now": 1002})
+        self.drain()
+        for event in ({"route_key": "temporary|2", "server_now": 1003},
+                      {"route_key": "online|1", "server_now": 1001}):
+            self.ns["on_source_route_changed"](event)
+        self.drain()
+        self.assertEqual(self.ns["close_checkin_popup"].call_count, 1)
+        self.ns["on_source_route_changed"]({"route_key": "online|3", "server_now": 1004})
+        self.ns["on_checkin_alert"](payload(route_key="online|3"))
+        self.ns["checkin_connection_changed"](False)
+        self.drain()
+        self.assertEqual(self.ns["close_checkin_popup"].call_count, 1)
+        self.ns["show_checkin_popup"].assert_not_called()
 
     def test_disconnect_invalidates_queued_timer_and_stops_existing_clock(self):
         self.timer.accept(payload(), 200)
