@@ -18,6 +18,8 @@ import tray     # 🖥️ ไอคอนถาด + เปิดเองตอ
 import updater  # 🔄 ระบบอัพเดทโปรแกรมจาก GitHub Releases
 import startup_policy  # วันหยุดข้ามเฉพาะการเปิดอัตโนมัติ ยังเปิดเองได้เสมอ
 import checkin_countdown
+import activity_countdown
+from activity_overlay import ActivityOverlay
 
 APP_NAME = "กระดิ่งทอง มรณะ"
 
@@ -744,6 +746,8 @@ checkin_state = {"win": None, "img": None, "alert": None,
                  "acked": None, "cleared": None, "seen": {}}
 checkin_clock = checkin_countdown.ServerClock()
 checkin_timer = checkin_countdown.CheckinCountdown(checkin_clock)
+activity_timer = activity_countdown.ActivityCountdown(checkin_clock)
+activity_overlay = ActivityOverlay(root, activity_timer)
 source_scope = checkin_countdown.SourceScope()
 checkin_sync = {"generation": 0, "busy": False, "next_at": 0.0}
 
@@ -758,8 +762,10 @@ def checkin_connection_changed(connected):
     checkin_sync.update(generation=checkin_sync["generation"] + 1, busy=False, next_at=0.0)
     source_scope.reset()
     checkin_clock.reset()
+    activity_overlay.clear()
     if not connected:
         checkin_timer.disconnect()
+        close_break_popup()
     render_checkin_timer()
 
 
@@ -811,6 +817,18 @@ def on_checkin_timer(data):
                 render_checkin_timer()
         if state["connected"] and generation == checkin_sync["generation"]:
             source_scope.dispatch(payload, update)
+    root.after(0, apply)
+
+
+@sio.on("activity_timer")
+def on_activity_timer(data):
+    received = time.monotonic()
+    generation = checkin_sync["generation"]
+    payload = dict(data) if isinstance(data, dict) else {}
+
+    def apply():
+        if state["connected"] and generation == checkin_sync["generation"]:
+            source_scope.dispatch(payload, lambda: activity_overlay.receive(payload, received))
     root.after(0, apply)
 
 
@@ -964,6 +982,7 @@ def on_source_route_changed(data):
         checkin_state.update(cleared=None, seen={})
         close_break_popup()
         break_state.update(acked=None, key=None)
+        activity_overlay.clear()
         checkin_timer.reset()
         render_checkin_timer()
         source_scope.flush()
@@ -995,11 +1014,12 @@ def on_checkin_alert_clear(data=None):
 
 
 # ========== ⏰ ป้ายเตือน "ใกล้หมดเวลาออกไปข้างนอก" ==========
-# เซิร์ฟเวอร์เฝ้าเวลาให้จากระบบ check-status แล้วส่ง break_warning มาเมื่อเหลือไม่ถึง 1 นาที
+# เซิร์ฟเวอร์ส่ง break_warning เมื่อเวลาบนจอเหลือ 1:30 นาที โดยใช้เส้นตายเดียวกับป้ายมุมจอ
 # (ส่งซ้ำอีกครั้งตอนเกินเวลาจริง) — ป้ายขึ้นที่เครื่องของคนนั้นคนเดียว ไม่มีข้อความเข้ากลุ่ม Telegram
 # ป้ายค้างบนจอจนกดรับทราบ หรือจนกดกลับที่นั่งในกลุ่ม (เซิร์ฟเวอร์ส่ง break_warning_clear มาเอง)
 break_state = {"win": None, "img": None, "tick": None, "deadline": 0.0,
-               "activity": "", "key": None, "acked": None}
+               "activity": "", "key": None, "acked": None, "acked_over": False,
+               "over": False, "alert": None, "received_at": None}
 
 
 def _fmt_mmss(sec):
@@ -1008,12 +1028,10 @@ def _fmt_mmss(sec):
 
 
 def _fmt_span(sec):
-    """เวลาแบบสั้นให้พอดีช่อง ไม่ล้น — 1 ชม. 19 น. / 35 น. / 5 น. 12 วิ / 45 วิ"""
-    sec = int(sec or 0)
+    """แสดงวินาทีจากระยะเวลาจริงที่เซิร์ฟเวอร์ส่งมา"""
+    sec = max(0, int(sec or 0))
     if sec >= 3600:
-        return f"{sec // 3600} ชม. {sec % 3600 // 60} น."
-    if sec >= 600:
-        return f"{sec // 60} น."  # สิบนาทีขึ้นไป วินาทีไม่มีความหมายแล้ว
+        return f"{sec // 3600} ชม. {sec % 3600 // 60} น. {sec % 60} วิ"
     if sec >= 60:
         return f"{sec // 60} น. {sec % 60} วิ"
     return f"{sec} วิ"
@@ -1032,6 +1050,7 @@ def close_break_popup(acked=False):
     """เก็บป้าย — acked=True คือผู้ใช้กดรับทราบเอง (รอบนั้นจะไม่เด้งซ้ำจนกว่าจะเกินเวลาจริง)"""
     if acked:
         break_state["acked"] = break_state.get("key")
+        break_state["acked_over"] = bool(break_state.get("over"))
     stop_break_alert()  # เก็บป้ายแล้วต้องเงียบทันที ทั้งเสียงเตือนและเสียงพูดที่ตั้งคิวไว้
     if break_state.get("tick") is not None:
         try:
@@ -1049,43 +1068,71 @@ def close_break_popup(acked=False):
             pass
 
 
+def _break_deadlines(alert, received_at, now):
+    """New servers supply absolute clocks; old servers retain receive-time fallback."""
+    if "deadline" in alert:
+        if checkin_clock.deadline(alert.get("deadline"), now) is None:
+            return None
+        return activity_countdown.local_deadlines(alert, received_at, checkin_clock, now)
+    remaining = alert.get("remaining")
+    if not checkin_countdown.number(remaining):
+        return None
+    actual = received_at + float(remaining)
+    return actual, actual - 5.0
+
+
 def _break_tick():
     """นับถอยหลังเองที่เครื่อง — ไม่ต้องรอเซิร์ฟเวอร์ส่งทุกวินาที ตัวเลขจึงเดินลื่นและตรง"""
     win = break_state["win"]
     if win is None or not win.winfo_exists():
         break_state["tick"] = None
         return
-    left = break_state["deadline"] - time.time()
+    if break_state.get("tick") is not None:
+        try:
+            root.after_cancel(break_state["tick"])
+        except (RuntimeError, tk.TclError):
+            pass
+        break_state["tick"] = None
+    now = time.monotonic()
+    deadlines = _break_deadlines(break_state["alert"], break_state["received_at"], now)
     act = break_state["activity"]
-    if left >= 0:
-        text = f"⏳ {act} — เหลืออีก {_fmt_mmss(left)} นาที รีบกดกลับที่นั่งด่วน"
+    if deadlines is None:
+        text = f"⏳ {act} — กำลังเทียบเวลาเซิร์ฟเวอร์"
+        color = C["amber"]
+    elif deadlines[0] - now >= 0:
+        left = deadlines[1] - now
+        text = f"⏳ {act} — เหลืออีก {_fmt_mmss(max(0, math.ceil(left)))} นาที รีบกดกลับที่นั่งด่วน"
         color = C["amber"]
     else:
-        text = f"🔴 {act} — เกินเวลามาแล้ว {_fmt_mmss(left)} นาที กดกลับที่นั่งด่วน"
+        actual_left = deadlines[0] - now
+        text = f"🔴 {act} — เกินเวลามาแล้ว {_fmt_mmss(actual_left)} นาที กดกลับที่นั่งด่วน"
         color = C["red"]
     try:
         win.info_label.config(text=text, fg=color)
     except Exception:
         pass
-    break_state["tick"] = root.after(1000, _break_tick)
+    break_state["tick"] = root.after(100, _break_tick)
 
 
-def show_break_popup(alert):
+def show_break_popup(alert, received_at=None):
+    received_at = time.monotonic() if received_at is None else received_at
+    deadlines = _break_deadlines(alert, received_at, time.monotonic())
+    valid_absolute = "deadline" in alert and activity_countdown.local_deadlines(alert, received_at) is not None
+    if deadlines is None and not valid_absolute:
+        return
     activity = str(alert.get("activity") or "ออกไปข้างนอก")
-    key = f"{activity}|{alert.get('since') or ''}"
+    key = str(alert.get("event_id") or f"{activity}|{alert.get('since') or ''}")
     over = bool(alert.get("over"))
-    if break_state.get("acked") == key and not over:
+    if break_state.get("acked") == key and (not over or break_state.get("acked_over")):
         return  # กดรับทราบรอบนี้ไปแล้ว — จะกวนอีกทีก็ต่อเมื่อเกินเวลาจริงเท่านั้น
-    try:
-        remaining = int(alert.get("remaining") or 0)
-    except (TypeError, ValueError):
-        remaining = 0
-    break_state.update({"deadline": time.time() + remaining, "activity": activity, "key": key})
+    newly_over = over and (key != break_state.get("key") or not break_state.get("over"))
+    break_state.update({"deadline": deadlines[1] if deadlines else None, "activity": activity, "key": key,
+                        "over": over, "alert": dict(alert), "received_at": received_at})
 
     win = break_state["win"]
     if win is not None and win.winfo_exists():
         _break_tick()          # ป้ายอยู่บนจอแล้ว — อัพเดทข้อความพอ ไม่ต้องสร้างใหม่
-        if over:
+        if newly_over:
             play_break_alert(activity)  # เพิ่งเปลี่ยนเป็น "เกินเวลา" — ส่งเสียงย้ำอีกครั้งหนึ่ง
         return
 
@@ -1154,11 +1201,12 @@ def show_break_popup(alert):
 
 @sio.on("break_warning")
 def on_break_warning(data):
+    received = time.monotonic()
     generation = checkin_sync["generation"]
     payload = dict(data) if isinstance(data, dict) else {}
     def apply():
         if state["connected"] and generation == checkin_sync["generation"]:
-            source_scope.dispatch(payload, lambda: show_break_popup(payload))
+            source_scope.dispatch(payload, lambda: show_break_popup(payload, received))
     root.after(0, apply)
 
 
@@ -2049,6 +2097,7 @@ def quit_app():
                                "และป้ายเตือนต่างๆ จนกว่าจะเปิดโปรแกรมใหม่", parent=root):
         return
     tray_icon.stop()
+    activity_overlay.close()
     root.destroy()
 
 
@@ -2089,6 +2138,7 @@ if START_HIDDEN:
 root.after(1000, tick_checkin_timer)
 root.mainloop()
 
+activity_overlay.close()
 tray_icon.stop()
 try:
     sio.disconnect()

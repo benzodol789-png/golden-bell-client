@@ -1084,12 +1084,10 @@ def open_day_stats():
 
 
 def _fmt_span(sec):
-    """เวลาแบบสั้นให้พอดีช่อง ไม่ล้น — 1 ชม. 19 น. / 35 น. / 5 น. 12 วิ / 45 วิ"""
-    sec = int(sec or 0)
+    """แสดงวินาทีจากระยะเวลาจริงที่เซิร์ฟเวอร์ส่งมา"""
+    sec = max(0, int(sec or 0))
     if sec >= 3600:
-        return f"{sec // 3600} ชม. {sec % 3600 // 60} น."
-    if sec >= 600:
-        return f"{sec // 60} น."
+        return f"{sec // 3600} ชม. {sec % 3600 // 60} น. {sec % 60} วิ"
     if sec >= 60:
         return f"{sec // 60} น. {sec % 60} วิ"
     return f"{sec} วิ"
@@ -1419,10 +1417,10 @@ status_info = {"people": {}, "round": 1}  # ข้อมูลล่าสุด
 
 
 def _fmt_dur(seconds):
-    seconds = int(seconds or 0)
+    seconds = max(0, int(seconds or 0))
     if seconds >= 3600:
-        return f"{seconds // 3600} ชม. {seconds % 3600 // 60} น."
-    return f"{seconds // 60} นาที" if seconds >= 60 else f"{seconds} วิ"
+        return f"{seconds // 3600} ชม. {seconds % 3600 // 60} น. {seconds % 60} วิ"
+    return f"{seconds // 60} น. {seconds % 60} วิ" if seconds >= 60 else f"{seconds} วิ"
 
 
 def _attendance_round(info):
