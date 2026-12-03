@@ -109,7 +109,7 @@ class SilentTimerUiTests(unittest.TestCase):
         path = Path(__file__).resolve().parents[1] / "student.py"
         names = {"render_checkin_timer", "on_checkin_timer", "on_checkin_alert", "on_members_status",
                  "checkin_connection_changed", "tick_checkin_timer", "sync_checkin_clock",
-                 "on_source_route_changed", "on_break_warning", "on_break_warning_clear"}
+                 "on_source_route_changed", "on_break_warning", "on_break_warning_clear", "_attendance_heading"}
         nodes = [node for node in ast.parse(path.read_text(encoding="utf-8-sig")).body
                  if isinstance(node, ast.FunctionDef) and node.name in names]
         for node in nodes:

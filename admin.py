@@ -1425,6 +1425,22 @@ def _fmt_dur(seconds):
     return f"{seconds // 60} นาที" if seconds >= 60 else f"{seconds} วิ"
 
 
+def _attendance_round(info):
+    """Use the person's announced round; older servers keep the room fallback."""
+    if "attendance_current_round" in info:
+        current = info["attendance_current_round"]
+        return current if type(current) is int and 0 <= current <= 3 else 0
+    current = status_info.get("round")
+    return current if type(current) is int and 1 <= current <= 3 else 1
+
+
+def _attendance_heading():
+    if any(isinstance(info, dict) and "attendance_current_round" in info
+           for info in status_info["people"].values()):
+        return "🔔 เช็คชื่อ (รอบของแต่ละคน)"
+    return f"🔔 เช็คชื่อ (รอบ {status_info['round']})"
+
+
 def _rounds_cell(info):
     """คืน (รูปจุดสี, ข้อความต่อท้าย) ของช่องเช็คชื่อ — เวลาโชว์เฉพาะรอบปัจจุบัน"""
     rounds = info.get("rounds") or []
@@ -1434,9 +1450,9 @@ def _rounds_cell(info):
     if rounds[0] in ("offshift", "holiday", "dayoff"):
         return None, {"offshift": "ไม่ใช่กะนี้", "holiday": "วันหยุด",
                       "dayoff": "วันหยุด (ลา)"}[rounds[0]]
-    cur = status_info["round"]
+    cur = _attendance_round(info)
     times = info.get("times") or []
-    at = times[cur - 1] if len(times) >= cur else ""
+    at = times[cur - 1] if cur and len(times) >= cur else ""
     return _dots_image(rounds), ("  " + at if at else "")
 
 
@@ -1490,7 +1506,7 @@ def _apply_member_status(data, generation):
         return
     status_info["people"] = data.get("people") or {}
     status_info["round"] = data.get("current_round") or 1
-    member_tree.heading("#0", text=f"🔔 เช็คชื่อ (รอบ {status_info['round']})")
+    member_tree.heading("#0", text=_attendance_heading())
     render_members(state["members_cache"])
 
 

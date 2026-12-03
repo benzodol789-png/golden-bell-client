@@ -15,7 +15,7 @@ FUNCTIONS = {'require_connection', 'require_admin_name', '_clear_member_rows',
              '_room_action_current', 'require_room_ready', 'check_selected', '_send_check',
              'cancel_selected', '_send_cancel', 'disconnect', 'connect', 'on_joined',
              'on_left', 'on_room_state', 'on_members_status', 'render_members',
-             '_apply_room_state', '_apply_member_status', 'create_room'}
+             '_apply_room_state', '_apply_member_status', 'create_room', '_attendance_heading'}
 
 
 class Queue:

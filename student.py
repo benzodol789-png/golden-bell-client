@@ -1581,6 +1581,22 @@ def _dots_image(rounds):
     return img
 
 
+def _attendance_round(info):
+    """Use the person's announced round; older servers keep the room fallback."""
+    if "attendance_current_round" in info:
+        current = info["attendance_current_round"]
+        return current if type(current) is int and 0 <= current <= 3 else 0
+    current = status_info.get("round")
+    return current if type(current) is int and 1 <= current <= 3 else 1
+
+
+def _attendance_heading():
+    if any(isinstance(info, dict) and "attendance_current_round" in info
+           for info in status_info["people"].values()):
+        return "🔔 เช็คชื่อ (รอบของแต่ละคน)"
+    return f"🔔 เช็คชื่อ (รอบ {status_info['round']})"
+
+
 def _rounds_cell(info):
     """คืน (รูปจุดสี, ข้อความต่อท้าย) ของช่องเช็คชื่อในตาราง — เวลาโชว์เฉพาะรอบปัจจุบัน"""
     rounds = (info.get("rounds") or []) if info.get("match") == "ok" else []
@@ -1588,9 +1604,9 @@ def _rounds_cell(info):
         return None, "—"
     if rounds[0] in ROUND_OFF_TEXT:  # ไม่ใช่กะนี้ / วันหยุด → เป็นข้อความไปเลย ไม่ต้องมีจุด
         return None, ROUND_OFF_TEXT[rounds[0]]
-    cur = status_info["round"]
+    cur = _attendance_round(info)
     times = info.get("times") or []
-    at = times[cur - 1] if len(times) >= cur else ""
+    at = times[cur - 1] if cur and len(times) >= cur else ""
     return _dots_image(rounds), ("  " + at if at else "")
 
 
@@ -1608,6 +1624,10 @@ def _my_checkin_note(info, rounds, times, cur):
         return "💤 ตอนนี้ไม่ใช่กะของคุณ", C["muted"]
     if rounds[0] in ("holiday", "dayoff"):
         return f"🌴 วันนี้เป็น{ROUND_OFF_TEXT[rounds[0]]}ของคุณ", C["gold_light"]
+    if cur == 0:
+        if info.get("attendance_available") is False or all(value == "unknown" for value in rounds):
+            return "❔ ยังไม่ทราบรอบเช็คชื่อของคุณ", C["muted"]
+        return "⏳ ยังไม่มีประกาศรอบเช็คชื่อของคุณ", C["muted"]
     st = rounds[cur - 1] if len(rounds) >= cur else "gray"
     at = times[cur - 1] if len(times) >= cur else ""
     if st == "green":
@@ -1622,7 +1642,7 @@ def _my_checkin_note(info, rounds, times, cur):
 def render_my_checkin():
     """จุด 3 รอบของตัวเองตัวใหญ่ใต้ชื่อ + คำอธิบาย (วงทองล้อม = รอบตอนนี้)"""
     info = status_info["people"].get(state["name"]) or {}
-    cur = status_info.get("round") or 1
+    cur = _attendance_round(info)
     rounds = list(info.get("rounds") or []) if info.get("match") == "ok" else []
     times = list(info.get("times") or [])
     my_dots.delete("all")
@@ -1647,7 +1667,7 @@ def render_my_checkin():
     text, color = _my_checkin_note(info, rounds, times, cur)
     my_note.config(text=text, fg=color)
     # ไอคอนถาด: จุดแดง = รอบนี้ยังไม่เช็ค / จุดเขียว = เช็คแล้ว — ซ่อนหน้าต่างไว้ก็ยังรู้
-    st_now = rounds[cur - 1] if (rounds and not off and len(rounds) >= cur) else ""
+    st_now = rounds[cur - 1] if (cur and rounds and not off and len(rounds) >= cur) else ""
     state["my_round"] = (cur, st_now)
     update_tray()
 
@@ -1692,7 +1712,7 @@ def on_members_status(data):
             return
         status_info["people"] = data.get("people") or {}
         status_info["round"] = data.get("current_round") or 1
-        member_tree.heading("#0", text=f"🔔 เช็คชื่อ (รอบ {status_info['round']})")
+        member_tree.heading("#0", text=_attendance_heading())
         cached = state.get("members_cache")
         if cached:
             render_members(cached)
