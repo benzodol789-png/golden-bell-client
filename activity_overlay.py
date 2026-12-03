@@ -7,7 +7,46 @@ import tkinter as tk
 
 from activity_countdown import label
 
-ALPHA = 0.66
+ALPHA = 0.38
+BACKGROUND = "#142238"
+TRANSPARENT = "#010203"
+NORMAL_COLOR = "#FFF3A3"
+WARNING_COLOR = "#FFC247"
+OVERDUE_COLOR = "#FF535E"
+
+SEGMENTS = {"0": "abcdef", "1": "bc", "2": "abdeg", "3": "abcdg", "4": "bcfg",
+            "5": "acdfg", "6": "acdefg", "7": "abc", "8": "abcdefg", "9": "abcdfg", "-": "g"}
+
+
+def draw_segments(canvas, text, color, width, height):
+    """Draw crisp lit segments only; unlit areas retain the transparent color key."""
+    canvas.delete("digits")
+    units = sum(12 if character == ":" else 32 for character in text) + max(0, len(text) - 1) * 7
+    scale = min(max(1, width - 4) / max(1, units), max(1, height - 4) / 58)
+    x, y = (width - units * scale) / 2, (height - 58 * scale) / 2
+    shapes = {
+        "a": (5, 0, 27, 0, 31, 4, 26, 7, 6, 7, 1, 4),
+        "g": (6, 25, 26, 25, 31, 29, 26, 33, 6, 33, 1, 29),
+        "d": (6, 51, 26, 51, 31, 54, 27, 58, 5, 58, 1, 54),
+        "f": (0, 6, 7, 10, 7, 23, 0, 27),
+        "b": (32, 6, 32, 27, 25, 23, 25, 10),
+        "e": (0, 31, 7, 35, 7, 48, 0, 52),
+        "c": (32, 31, 32, 52, 25, 48, 25, 35),
+    }
+    for character in text:
+        if character == ":":
+            for center in (19, 39):
+                canvas.create_oval(x + 3 * scale, y + (center - 3) * scale,
+                                   x + 9 * scale, y + (center + 3) * scale,
+                                   fill=color, outline="#0D1522", width=max(1, scale), tags="digits")
+            x += 19 * scale
+        else:
+            for segment in SEGMENTS.get(character, ""):
+                points = shapes[segment]
+                canvas.create_polygon(*(x + value * scale if index % 2 == 0 else y + value * scale
+                                        for index, value in enumerate(points)),
+                                      fill=color, outline="#0D1522", width=max(1, scale), tags="digits")
+            x += 39 * scale
 
 
 def overlay_geometry(work_area, scale=1.0):
@@ -15,8 +54,8 @@ def overlay_geometry(work_area, scale=1.0):
     left, top, right, bottom = work_area
     scale = max(0.75, min(float(scale), 4.0))
     margin = max(8, round(18 * scale))
-    width = min(round(268 * scale), max(1, right - left - 2 * margin))
-    height = min(round(104 * scale), max(1, bottom - top - 2 * margin))
+    width = min(round(286 * scale), max(1, right - left - 2 * margin))
+    height = min(round(128 * scale), max(1, bottom - top - 2 * margin))
     return width, height, max(left, right - width - margin), max(top, bottom - height - margin)
 
 
@@ -52,7 +91,7 @@ class _WindowsPlatform:
         handle = window.winfo_id()
         return self.user32.GetAncestor(handle, 2) or handle
 
-    def configure(self, window, alpha=ALPHA):
+    def configure(self, window, alpha=ALPHA, color_key=None):
         if self.user32 is None:
             return False  # Never expose an input-blocking fallback HUD.
         handle = self.handle(window)
@@ -63,7 +102,12 @@ class _WindowsPlatform:
         result = self.set_style(handle, -20, wanted)
         if result == 0 and ctypes.get_last_error():
             return False
-        return bool(self.user32.SetLayeredWindowAttributes(handle, 0, round(alpha * 255), 2))
+        key = 0
+        if color_key is not None:
+            red, green, blue = (int(color_key[index:index + 2], 16) for index in (1, 3, 5))
+            key = red | (green << 8) | (blue << 16)
+        return bool(self.user32.SetLayeredWindowAttributes(handle, key, round(alpha * 255),
+                                                           3 if color_key is not None else 2))
 
     def placement(self, root):
         if self.user32 is None:
@@ -101,23 +145,38 @@ class ActivityOverlay:
         self.geometry = None
         self.scale = None
         self.last_text = None
+        self.display_text = ""
         self.native = _WindowsPlatform()
+        self.background = tk.Toplevel(root, takefocus=False)
+        self.background.withdraw()
+        self.background.overrideredirect(True)
+        self.background.configure(background=BACKGROUND)
+        self.background.attributes("-alpha", ALPHA)
+        self.background.attributes("-topmost", True)
+        self.background.protocol("WM_DELETE_WINDOW", self.clear)
         self.window = tk.Toplevel(root, takefocus=False)
         self.window.withdraw()
         self.window.overrideredirect(True)
-        self.window.configure(background="#172033")
-        self.window.attributes("-alpha", ALPHA)
+        self.window.configure(background=TRANSPARENT)
+        self.transparency_ready = False
+        if sys.platform == "win32":
+            try:
+                self.window.attributes("-transparentcolor", TRANSPARENT)
+                self.transparency_ready = True
+            except tk.TclError:
+                pass
+        self.window.attributes("-alpha", 1.0)
         self.window.attributes("-topmost", True)
         self.window.protocol("WM_DELETE_WINDOW", self.clear)
-        self.heading = tk.Label(self.window, text="", background="#172033", foreground="#D4DBE7",
+        self.heading = tk.Label(self.window, text="", background=TRANSPARENT, foreground="#DBE4F1",
                                 takefocus=False, anchor="center")
-        self.heading.pack(fill="x", pady=(8, 0))
-        self.counter = tk.Label(self.window, text="", background="#172033", foreground="#F1F5F9",
-                                takefocus=False, anchor="center")
+        self.heading.pack(fill="x", pady=(9, 3))
+        self.counter = tk.Canvas(self.window, background=TRANSPARENT, takefocus=False, highlightthickness=0,
+                                 borderwidth=0)
         self.counter.pack(fill="x")
-        self.detail = tk.Label(self.window, text="", background="#172033", foreground="#D4DBE7",
+        self.detail = tk.Label(self.window, text="", background=TRANSPARENT, foreground="#B7C7DD",
                                takefocus=False, anchor="center")
-        self.detail.pack(fill="x")
+        self.detail.pack(fill="x", pady=(3, 0))
         self._schedule()
 
     def _schedule(self):
@@ -132,9 +191,12 @@ class ActivityOverlay:
             self._schedule()
 
     def _hide(self):
-        if self.visible:
-            self.window.withdraw()
-            self.visible = False
+        for window in (self.window, self.background):
+            try:
+                window.withdraw()
+            except tk.TclError:
+                pass
+        self.visible = False
 
     def receive(self, payload, received_mono=None):
         if self.closed:
@@ -153,6 +215,9 @@ class ActivityOverlay:
         if self.closed:
             return
         try:
+            if not self.transparency_ready:
+                self._hide()
+                return
             now = time.monotonic()
             view = self.model.view(now)
             if not view["visible"]:
@@ -167,31 +232,37 @@ class ActivityOverlay:
                 geometry = overlay_geometry(work_area, scale)
                 if scale != self.scale:
                     self.heading.configure(font=("Segoe UI", -round(15 * scale)))
-                    self.counter.configure(font=("Segoe UI", -round(34 * scale), "bold"))
                     self.detail.configure(font=("Segoe UI", -round(12 * scale)))
                     self.scale = scale
                 if geometry != self.geometry:
-                    self.window.geometry(f"{geometry[0]}x{geometry[1]}{geometry[2]:+d}{geometry[3]:+d}")
+                    for window in (self.background, self.window):
+                        window.geometry(f"{geometry[0]}x{geometry[1]}{geometry[2]:+d}{geometry[3]:+d}")
+                    self.counter.configure(height=max(1, min(round(64 * scale), geometry[1] - round(54 * scale))))
                     self.geometry = geometry
+                    self.last_text = None
+                self.background.update_idletasks()
                 self.window.update_idletasks()
-                if not self.native.configure(self.window):
+                if (not self.native.configure(self.background, alpha=ALPHA)
+                        or not self.native.configure(self.window, alpha=1.0, color_key=TRANSPARENT)):
                     self._hide()
                     return
-                if not self.visible:
-                    self.window.deiconify()
-                if not self.native.show(self.window, geometry):
-                    self.window.withdraw()
-                    self.visible = False
-                    return
+                for window in (self.background, self.window):
+                    if not self.visible:
+                        window.deiconify()
+                    if not self.native.show(window, geometry):
+                        self._hide()
+                        return
                 self.visible, self.last_layout_at = True, now
-            color = "#FCA5A5" if view["over"] else "#FDE68A" if view["warning"] else "#F1F5F9"
+            color = OVERDUE_COLOR if view["over"] else WARNING_COLOR if view["warning"] else NORMAL_COLOR
             detail = ("กำลังเทียบเวลา" if view["phase"] == "syncing" else
                       "เกินเวลาจริง" if view["over"] else "เหลือเวลา" if view["seconds"] else "กำลังครบเวลาจริง")
             text = (view["activity"], label(view), detail, color)
             if text != self.last_text:
                 self.heading.configure(text=text[0])
-                self.counter.configure(text=text[1], foreground=text[3])
+                draw_segments(self.counter, text[1], text[3], self.geometry[0],
+                              max(1, min(round(64 * self.scale), self.geometry[1] - round(54 * self.scale))))
                 self.detail.configure(text=text[2])
+                self.display_text = text[1]
                 self.last_text = text
         except (tk.TclError, OSError, AttributeError):
             self._hide()
@@ -206,7 +277,9 @@ class ActivityOverlay:
             except tk.TclError:
                 pass
             self.after_id = None
-        try:
-            self.window.destroy()
-        except tk.TclError:
-            pass
+        self.visible = False
+        for window in (self.window, self.background):
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
