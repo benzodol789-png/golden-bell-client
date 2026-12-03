@@ -28,7 +28,8 @@ class RoomEntryTests(unittest.TestCase):
         self.sio, self.messagebox = Mock(), Mock()
         self.state = {"connected": True}
         self.ns = {"state": self.state, "room_tree": self.tree,
-                   "sio": self.sio, "messagebox": self.messagebox}
+                   "sio": self.sio, "messagebox": self.messagebox,
+                   "_clear_member_rows": Mock()}
         exec(self.code, self.ns)
         self.event = SimpleNamespace(x=25, y=70)
 

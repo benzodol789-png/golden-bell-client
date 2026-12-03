@@ -17,6 +17,7 @@ FUNCTIONS = {
     "require_connection", "require_admin_name", "_selected_manage_members",
     "_member_names_text", "_send_member_action", "kick_selected_members",
     "move_selected_members", "render_members",
+    "require_room_ready", "_room_action_current",
 }
 
 
@@ -77,6 +78,8 @@ class RoomControlsTests(unittest.TestCase):
         ]
         self.state = {
             "connected": True, "room": "Source", "admin_name": "Admin",
+            "connection_generation": 1, "joined_generation": 1,
+            "join_target": "Source", "room_ready": True,
             "rooms": [{"name": name} for name in ("Source", "Room B", "Room C")],
             "members_cache": {"room": "Source", "admins": 1,
                               "members": copy.deepcopy(self.members)},
