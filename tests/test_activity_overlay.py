@@ -22,7 +22,6 @@ class ActivityOverlayTests(unittest.TestCase):
         self.native.placement.return_value = ((0, 0, 1920, 1040), 1.0)
         self.native.configure.return_value = self.native.show.return_value = True
         for target, value in (("tk.Toplevel", Mock(side_effect=(self.background, self.window))),
-                              ("tk.Label", Mock(side_effect=lambda *a, **k: Mock())),
                               ("tk.Canvas", Mock(side_effect=lambda *a, **k: Mock())),
                               ("_WindowsPlatform", Mock(return_value=self.native)), ("time.monotonic", lambda: self.now)):
             guard = patch.object(activity_overlay, target, value) if "." not in target else patch("activity_overlay." + target, value)
@@ -72,11 +71,23 @@ class ActivityOverlayTests(unittest.TestCase):
         self.clock.reset()
         self.hud.receive(payload(), 200)
         self.assertEqual(self.hud.display_text, "--:--")
-        self.assertIn("เทียบเวลา", self.hud.detail.configure.call_args.kwargs["text"])
+        self.assertIn("เทียบเวลา", self.hud.detail.create_text.call_args.kwargs["text"])
         self.clock.sample(1001, 201, 201)
         self.now = 201
         self.hud.refresh()
         self.assertEqual(self.hud.display_text, "05:54")
+
+    def test_both_captions_have_dark_outline_under_their_opaque_light_text(self):
+        self.hud.receive(payload(), 200)
+        for canvas, expected in ((self.hud.heading, "ปวดน้อย"), (self.hud.detail, "เหลือเวลา")):
+            calls = canvas.create_text.call_args_list
+            self.assertGreater(len(calls), 1)
+            foreground = calls[-1]
+            self.assertEqual(foreground.kwargs["text"], expected)
+            self.assertNotEqual(foreground.kwargs["fill"], activity_overlay.TRANSPARENT)
+            self.assertTrue(all(call.kwargs["text"] == expected and
+                                call.kwargs["fill"] not in (foreground.kwargs["fill"], activity_overlay.TRANSPARENT)
+                                for call in calls[:-1]))
 
     def test_amber_starts_at_visual_ninety_but_red_waits_for_real_overdue(self):
         for elapsed, text, color in ((264.999, "01:31", activity_overlay.NORMAL_COLOR),

@@ -18,6 +18,17 @@ SEGMENTS = {"0": "abcdef", "1": "bc", "2": "abdeg", "3": "abcdg", "4": "bcfg",
             "5": "acdfg", "6": "acdefg", "7": "abc", "8": "abcdefg", "9": "abcdfg", "-": "g"}
 
 
+def draw_caption(canvas, text, color, width, height, font_size, scale=1.0):
+    """Opaque outlined text remains readable above a pale underlying window."""
+    canvas.delete("caption")
+    x, y = width / 2, height / 2
+    offset = max(1, round(scale))
+    options = {"text": text, "font": ("Segoe UI", -round(font_size * scale)), "tags": "caption"}
+    for dx, dy in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
+        canvas.create_text(x + dx * offset, y + dy * offset, fill="#0D1522", **options)
+    canvas.create_text(x, y, fill=color, **options)
+
+
 def draw_segments(canvas, text, color, width, height):
     """Draw crisp lit segments only; unlit areas retain the transparent color key."""
     canvas.delete("digits")
@@ -168,14 +179,14 @@ class ActivityOverlay:
         self.window.attributes("-alpha", 1.0)
         self.window.attributes("-topmost", True)
         self.window.protocol("WM_DELETE_WINDOW", self.clear)
-        self.heading = tk.Label(self.window, text="", background=TRANSPARENT, foreground="#DBE4F1",
-                                takefocus=False, anchor="center")
+        self.heading = tk.Canvas(self.window, background=TRANSPARENT, takefocus=False, highlightthickness=0,
+                                 borderwidth=0)
         self.heading.pack(fill="x", pady=(9, 3))
         self.counter = tk.Canvas(self.window, background=TRANSPARENT, takefocus=False, highlightthickness=0,
                                  borderwidth=0)
         self.counter.pack(fill="x")
-        self.detail = tk.Label(self.window, text="", background=TRANSPARENT, foreground="#B7C7DD",
-                               takefocus=False, anchor="center")
+        self.detail = tk.Canvas(self.window, background=TRANSPARENT, takefocus=False, highlightthickness=0,
+                                borderwidth=0)
         self.detail.pack(fill="x", pady=(3, 0))
         self._schedule()
 
@@ -231,9 +242,10 @@ class ActivityOverlay:
                 work_area, scale = placement
                 geometry = overlay_geometry(work_area, scale)
                 if scale != self.scale:
-                    self.heading.configure(font=("Segoe UI", -round(15 * scale)))
-                    self.detail.configure(font=("Segoe UI", -round(12 * scale)))
+                    self.heading.configure(height=round(23 * scale))
+                    self.detail.configure(height=round(18 * scale))
                     self.scale = scale
+                    self.last_text = None
                 if geometry != self.geometry:
                     for window in (self.background, self.window):
                         window.geometry(f"{geometry[0]}x{geometry[1]}{geometry[2]:+d}{geometry[3]:+d}")
@@ -258,10 +270,12 @@ class ActivityOverlay:
                       "เกินเวลาจริง" if view["over"] else "เหลือเวลา" if view["seconds"] else "กำลังครบเวลาจริง")
             text = (view["activity"], label(view), detail, color)
             if text != self.last_text:
-                self.heading.configure(text=text[0])
+                draw_caption(self.heading, text[0], "#DBE4F1", self.geometry[0], round(23 * self.scale),
+                             15, self.scale)
                 draw_segments(self.counter, text[1], text[3], self.geometry[0],
                               max(1, min(round(64 * self.scale), self.geometry[1] - round(54 * self.scale))))
-                self.detail.configure(text=text[2])
+                draw_caption(self.detail, text[2], "#B7C7DD", self.geometry[0], round(18 * self.scale),
+                             12, self.scale)
                 self.display_text = text[1]
                 self.last_text = text
         except (tk.TclError, OSError, AttributeError):
