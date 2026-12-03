@@ -827,8 +827,11 @@ def on_activity_timer(data):
     payload = dict(data) if isinstance(data, dict) else {}
 
     def apply():
+        def update():
+            if activity_overlay.receive(payload, received):
+                _update_break_clock(activity_timer.payload)
         if state["connected"] and generation == checkin_sync["generation"]:
-            source_scope.dispatch(payload, lambda: activity_overlay.receive(payload, received))
+            source_scope.dispatch(payload, update)
     root.after(0, apply)
 
 
@@ -981,7 +984,8 @@ def on_source_route_changed(data):
         close_checkin_popup(clear_alert=True)
         checkin_state.update(cleared=None, seen={})
         close_break_popup()
-        break_state.update(acked=None, key=None)
+        break_state.update(acked=None, acked_over=False, key=None, alert=None, received_at=None, deadline=0.0,
+                           over=False)
         activity_overlay.clear()
         checkin_timer.reset()
         render_checkin_timer()
@@ -1081,6 +1085,33 @@ def _break_deadlines(alert, received_at, now):
     return actual, actual - 5.0
 
 
+def _break_clock_payload(alert):
+    """Reuse only a validated clock for the exact same raw event and source route."""
+    result = activity_countdown.merge_clock(alert, break_state.get("alert"))
+    if result is not None:
+        result = activity_countdown.merge_clock(result, activity_timer.active_payload)
+    return result
+
+
+
+def _update_break_clock(timer):
+    """A silent heartbeat may refine an existing popup; it never opens or rings one."""
+    alert = break_state.get("alert")
+    if (not isinstance(alert, dict) or not isinstance(timer, dict) or not timer.get("event_id")
+            or timer["event_id"] != alert.get("event_id") or "clock" not in timer):
+        return
+    updated = activity_countdown.merge_clock(alert, timer)
+    if updated is None or updated.get("clock") == alert.get("clock"):
+        return
+    break_state["alert"] = updated
+    deadlines = _break_deadlines(updated, break_state["received_at"], time.monotonic())
+    break_state["deadline"] = deadlines[1] if deadlines else None
+    window = break_state.get("win")
+    if window is not None and window.winfo_exists():
+        _break_tick()
+
+
+
 def _break_tick():
     """นับถอยหลังเองที่เครื่อง — ไม่ต้องรอเซิร์ฟเวอร์ส่งทุกวินาที ตัวเลขจึงเดินลื่นและตรง"""
     win = break_state["win"]
@@ -1115,6 +1146,9 @@ def _break_tick():
 
 
 def show_break_popup(alert, received_at=None):
+    alert = _break_clock_payload(alert)
+    if alert is None:
+        return
     received_at = time.monotonic() if received_at is None else received_at
     deadlines = _break_deadlines(alert, received_at, time.monotonic())
     valid_absolute = "deadline" in alert and activity_countdown.local_deadlines(alert, received_at) is not None
@@ -1122,7 +1156,8 @@ def show_break_popup(alert, received_at=None):
         return
     activity = str(alert.get("activity") or "ออกไปข้างนอก")
     key = str(alert.get("event_id") or f"{activity}|{alert.get('since') or ''}")
-    over = bool(alert.get("over"))
+    verified = activity_countdown.verified_clock(alert)
+    over = verified["deadline"] < alert["server_now"] if verified else bool(alert.get("over"))
     if break_state.get("acked") == key and (not over or break_state.get("acked_over")):
         return  # กดรับทราบรอบนี้ไปแล้ว — จะกวนอีกทีก็ต่อเมื่อเกินเวลาจริงเท่านั้น
     newly_over = over and (key != break_state.get("key") or not break_state.get("over"))
@@ -1221,6 +1256,7 @@ def on_break_warning_clear(data=None):
         def update():
             break_state["acked"] = None
             close_break_popup()
+            break_state.update(alert=None, received_at=None, deadline=0.0, key=None, over=False)
         source_scope.dispatch(payload, update)
     root.after(0, _apply)
 

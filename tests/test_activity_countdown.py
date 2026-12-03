@@ -1,9 +1,10 @@
 """Activity HUD timing uses server epoch plus monotonic time, never arrival as start."""
 import copy
+import math
 import unittest
 from unittest.mock import patch
 
-from activity_countdown import ActivityCountdown, label, local_deadlines
+from activity_countdown import ActivityCountdown, label, local_deadlines, verified_clock
 from checkin_countdown import ServerClock
 
 
@@ -22,6 +23,16 @@ def hidden(phase="idle", now=1001):
     return {"phase": phase, "event_id": "", "activity": "", "server_now": now,
             "started_at": None, "limit": None, "deadline": None, "display_deadline": None,
             "remaining": None, "actual_remaining": None, "over": False}
+
+
+def authoritative_clock(packet, delta=1.0):
+    start = packet["started_at"] - delta
+    return {"schema": 1, "kind": "bot_success_line", "source_id": packet["source_id"],
+            "user_id": packet["user_id"], "activity": packet["activity"],
+            "recorded_start": packet["started_at"], "limit": packet["limit"], "started_at": start,
+            "deadline": start + packet["limit"], "display_deadline": start + packet["limit"] - 5,
+            "evidence": {"source_id": "fictional-collector", "chat_id": -1000000000123,
+                         "message_id": 123, "message_date": packet["started_at"]}}
 
 
 class ActivityCountdownTests(unittest.TestCase):
@@ -130,6 +141,96 @@ class ActivityCountdownTests(unittest.TestCase):
         self.assertFalse(self.model.view(201)["visible"])
         self.assertEqual(self.clock.offset, offset)
         self.assertIsNone(local_deadlines({}, 201, self.clock))
+
+    def test_verified_clock_uses_exact_evidence_delta_and_leaves_raw_fields_unchanged(self):
+        for delta in (0, 1, 2.75, 300):
+            with self.subTest(delta=delta):
+                self.model.clear()
+                base = payload()
+                packet = dict(base, clock=authoritative_clock(base, delta))
+                self.clock.sample(1000, 200, 200)
+                self.assertTrue(self.model.accept(packet, 200))
+                self.assertEqual({key: self.model.payload[key] for key in base}, base)
+                self.assertEqual(local_deadlines(packet, 202, self.clock, 203), (560 - delta, 555 - delta))
+                view = self.model.view(200)
+                self.assertAlmostEqual(view["actual_remaining"], 360 - delta)
+                self.assertEqual(view["seconds"], math.ceil(355 - delta))
+
+    def test_verified_actual_overdue_is_separate_from_visual_zero_and_raw_overdue(self):
+        clock = authoritative_clock(payload())
+        for elapsed, over in ((354, False), (359, False), (359.001, True)):
+            with self.subTest(elapsed=elapsed):
+                view = self.feed(elapsed, clock=clock)
+                self.assertEqual(view["seconds"], 0)
+                self.assertEqual(view["over"], over)
+                self.assertFalse(self.model.payload["over"])
+                self.assertEqual(self.model.payload["phase"], "running")
+
+    def test_same_event_upgrade_latches_across_missing_optional_fields_and_outage(self):
+        self.feed()
+        clock = authoritative_clock(payload())
+        self.feed(1, clock=clock)
+        clock["evidence"]["message_id"] = 999  # Caller mutation cannot change retained proof.
+        self.assertEqual(self.model.payload["clock"]["evidence"]["message_id"], 123)
+        self.feed(2)
+        self.assertEqual(self.model.view(202)["actual_remaining"], 357)
+        self.assertTrue(self.model.accept(hidden("unavailable", now=1003), 203))
+        self.feed(4)
+        self.assertEqual(self.model.view(204)["actual_remaining"], 355)
+        self.assertFalse(self.model.view(209.01)["visible"])
+
+    def test_changed_or_stale_proof_cannot_replace_clock_or_extend_freshness(self):
+        good = authoritative_clock(payload())
+        self.feed(5, clock=good)
+        before = copy.deepcopy(self.model.payload)
+        changed = copy.deepcopy(good)
+        changed["evidence"]["message_id"] += 1
+        for packet in (payload(6, clock=changed), payload(6, clock=authoritative_clock(payload(), 2)),
+                       payload(4, clock=good), payload(6, route_key="different-route", clock=good)):
+            self.assertFalse(self.model.accept(packet, 206))
+            self.assertEqual(self.model.payload, before)
+        self.assertFalse(self.model.view(210.01)["visible"])
+
+    def test_return_and_route_clear_remove_proof_and_do_not_reopen_finished_episode(self):
+        self.feed(clock=authoritative_clock(payload()))
+        self.assertTrue(self.model.accept(hidden("unavailable"), 201))
+        self.assertTrue(self.model.accept(hidden(now=1002), 202))
+        self.assertIsNone(self.model.active_payload)
+        self.assertFalse(self.model.accept(payload(3, clock=authoritative_clock(payload())), 203))
+        self.model.clear()
+        self.feed(4)
+        self.assertNotIn("clock", self.model.payload)
+        self.assertEqual(self.model.view(204)["actual_remaining"], 356)
+
+    def test_invalid_or_mismatched_evidence_never_silently_falls_back_to_raw_clock(self):
+        good = dict(payload(), clock=authoritative_clock(payload()))
+        mutations = (("user_id", "900002"), ("source_id", "different-source"), ("activity", "ปวดหนัก"), ("activity", []),
+                     ("recorded_start", 1001), ("limit", 480), ("schema", True), ("kind", "message_date"),
+                     ("started_at", float("nan")), ("deadline", 9999), ("extra", "untrusted"))
+        packets = []
+        for key, value in mutations:
+            packet = copy.deepcopy(good)
+            packet["clock"][key] = value
+            packets.append(packet)
+        for key, value in (("chat_id", 123), ("chat_id", True), ("message_id", 0),
+                           ("message_date", 1001), ("source_id", "x" * 129), ("extra", "ignored?")):
+            packet = copy.deepcopy(good)
+            packet["clock"]["evidence"][key] = value
+            packets.append(packet)
+        packets += [dict(payload(), clock=authoritative_clock(payload(), delta)) for delta in (-1, 300.001)]
+        packets.append(dict(payload(), clock=None))
+        for packet in packets:
+            with self.subTest(clock=packet["clock"]):
+                self.assertIsNone(verified_clock(packet))
+                self.assertIsNone(local_deadlines(packet, 200, self.clock))
+                self.assertFalse(self.model.accept(packet, 200))
+
+    def test_warning_payload_can_keep_legacy_actual_remaining_with_optional_clock(self):
+        packet = dict(payload(265), clock=authoritative_clock(payload()))
+        packet["remaining"] = packet["actual_remaining"]  # Existing break_warning contract.
+        self.clock.sample(1265, 465, 465)
+        self.assertEqual(local_deadlines(packet, 465, self.clock, 465), (559, 554))
+        self.assertEqual(packet["remaining"], 95)
 
 
 if __name__ == "__main__":

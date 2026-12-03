@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import activity_countdown
 import checkin_countdown
+from test_activity_countdown import authoritative_clock
 
 
 def payload(**changes):
@@ -24,7 +25,7 @@ class EmployeeActivityTests(unittest.TestCase):
         path = Path(__file__).resolve().parents[1] / "student.py"
         names = {"on_activity_timer", "on_break_warning", "on_break_warning_clear", "on_source_route_changed",
                  "checkin_connection_changed", "_break_deadlines", "_break_tick", "show_break_popup",
-                 "close_break_popup", "_fmt_mmss", "_fmt_span"}
+                 "_break_clock_payload", "_update_break_clock", "close_break_popup", "_fmt_mmss", "_fmt_span"}
         nodes = [node for node in ast.parse(path.read_text(encoding="utf-8-sig")).body
                  if isinstance(node, ast.FunctionDef) and node.name in names]
         assert len(nodes) == len(names)
@@ -65,7 +66,7 @@ class EmployeeActivityTests(unittest.TestCase):
                    "time": SimpleNamespace(monotonic=lambda: self.now,
                                            time=Mock(side_effect=AssertionError("No wall-clock countdown"))),
                    "activity_countdown": activity_countdown, "checkin_countdown": checkin_countdown,
-                   "activity_overlay": self.overlay, "checkin_clock": self.clock,
+                   "activity_overlay": self.overlay, "activity_timer": self.model, "checkin_clock": self.clock,
                    "checkin_timer": Mock(), "checkin_sync": {"generation": 1},
                    "state": self.state, "source_scope": self.scope, "break_state": self.break_state,
                    "checkin_state": {}, "render_checkin_timer": Mock(), "close_checkin_popup": Mock(),
@@ -189,6 +190,119 @@ class EmployeeActivityTests(unittest.TestCase):
         self.ns["play_break_alert"].assert_not_called()
         self.assertEqual(self.ns["_fmt_span"](3672), "1 ชม. 1 น. 12 วิ")
         self.assertEqual(self.ns["_fmt_span"](2112), "35 น. 12 วิ")
+
+    def test_timer_proof_refines_open_popup_without_reopening_sound_or_received_time_reset(self):
+        alert = payload(server_now=2705.0, remaining=95.0, actual_remaining=95.0)
+        self.clock.sample(2705, 200, 200)
+        self.ns["show_break_popup"](alert, 200)
+        original = dict(alert)
+        self.now = 201
+        clock = authoritative_clock(payload())
+        self.ns["on_activity_timer"](payload(server_now=2706, remaining=89, actual_remaining=94, clock=clock))
+        self.drain_ui()
+        self.assertEqual(self.break_state["received_at"], 200)
+        self.assertEqual(self.break_state["deadline"], 289)
+        self.assertEqual({key: self.break_state["alert"][key] for key in original}, original)
+        self.assertIn("1:28", self.window.info_label.config.call_args.kwargs["text"])
+        self.tk.Toplevel.assert_called_once()
+        self.ns["play_break_alert"].assert_called_once()
+        self.ns["show_break_popup"](alert, 201)  # An old-format repeat cannot discard retained proof.
+        self.assertEqual(self.break_state["alert"]["clock"], clock)
+        self.assertEqual(self.break_state["deadline"], 289)
+        self.ns["play_break_alert"].assert_called_once()
+
+    def test_silent_proof_preserves_ack_but_separate_corrected_overdue_warning_can_ring_once(self):
+        alert = payload(server_now=2705, remaining=95, actual_remaining=95)
+        self.clock.sample(2705, 200, 200)
+        self.ns["show_break_popup"](alert, 200)
+        self.ns["close_break_popup"](acked=True)
+        ack = self.break_state["acked"]
+        self.now = 201
+        clock = authoritative_clock(payload())
+        self.ns["on_activity_timer"](payload(server_now=2706, remaining=89, actual_remaining=94, clock=clock))
+        self.drain_ui()
+        self.assertIsNone(self.break_state["win"])
+        self.assertEqual(self.break_state["acked"], ack)
+        self.assertFalse(self.break_state["acked_over"])
+        self.tk.Toplevel.assert_called_once()
+        self.ns["play_break_alert"].assert_called_once()
+        self.now = 294.5
+        self.window.winfo_exists.return_value = True
+        # Bot deadline passed, but all original/raw fields still say not overdue.
+        overdue = payload(server_now=2799.5, remaining=0.5, actual_remaining=0.5, clock=clock)
+        self.assertFalse(overdue["over"])
+        self.ns["show_break_popup"](overdue, self.now)
+        self.assertTrue(self.break_state["over"])
+        self.assertEqual(self.window.info_label.config.call_args.kwargs["fg"], "red")
+        self.assertEqual(self.ns["play_break_alert"].call_count, 2)
+        self.ns["show_break_popup"](overdue, self.now)
+        self.assertEqual(self.ns["play_break_alert"].call_count, 2)
+
+    def test_invalid_proof_cannot_open_popup_or_replace_its_clock(self):
+        clock = authoritative_clock(payload())
+        alert = payload(server_now=2705, remaining=95, actual_remaining=95, clock=clock)
+        self.clock.sample(2705, 200, 200)
+        bad = dict(alert, clock={**clock, "user_id": "900002"})
+        self.ns["show_break_popup"](bad, 200)
+        self.tk.Toplevel.assert_not_called()
+        self.ns["show_break_popup"](alert, 200)
+        self.ns["show_break_popup"](dict(alert, clock=authoritative_clock(payload(), 2)), 201)
+        self.assertEqual(self.break_state["alert"]["clock"], clock)
+        self.ns["play_break_alert"].assert_called_once()
+
+    def test_valid_proof_waits_for_clock_sync_without_losing_the_single_popup(self):
+        alert = payload(server_now=2705, remaining=95, actual_remaining=95,
+                        clock=authoritative_clock(payload(), 2.75))
+        self.ns["show_break_popup"](alert, 200)
+        self.assertIn("กำลังเทียบเวลา", self.window.info_label.config.call_args.kwargs["text"])
+        self.clock.sample(2708, 203, 203)
+        self.now = 203
+        self.ns["_break_tick"]()
+        self.assertIn("1:25", self.window.info_label.config.call_args.kwargs["text"])
+        self.ns["play_break_alert"].assert_called_once()
+
+    def test_route_change_discards_old_proof_so_same_raw_id_can_warn_for_new_source(self):
+        old = payload(server_now=2705, remaining=95, actual_remaining=95,
+                      clock=authoritative_clock(payload()))
+        self.clock.sample(2705, 200, 200)
+        self.ns["on_break_warning"](old)
+        self.drain_ui()
+        self.assertIsNotNone(self.break_state["win"])
+        self.ns["on_source_route_changed"]({"route_key": "900001:temporary:2", "server_now": 2706})
+        self.drain_ui()
+        self.assertIsNone(self.break_state["alert"])
+        self.assertIsNone(self.break_state["received_at"])
+        self.assertEqual(self.break_state["deadline"], 0)
+        changed = payload(server_now=2706, remaining=94, actual_remaining=94,
+                          source_id="new-source", route_key="900001:temporary:2")
+        changed["clock"] = authoritative_clock(changed, 2)
+        self.window.winfo_exists.return_value = True
+        self.now = 201
+        self.ns["on_break_warning"](changed)
+        self.drain_ui()
+        self.assertIsNotNone(self.break_state["win"])
+        self.assertEqual(self.break_state["alert"]["clock"], changed["clock"])
+        self.assertEqual(self.tk.Toplevel.call_count, 2)
+        self.assertEqual(self.ns["play_break_alert"].call_count, 2)
+        self.ns["on_break_warning"](old)  # Retired-route packets stay discarded.
+        self.drain_ui()
+        self.assertEqual(self.tk.Toplevel.call_count, 2)
+        self.assertEqual(self.break_state["alert"]["route_key"], "900001:temporary:2")
+
+    def test_explicit_break_clear_removes_popup_proof_without_resetting_checkin(self):
+        alert = payload(server_now=2705, remaining=95, actual_remaining=95,
+                        clock=authoritative_clock(payload()))
+        self.clock.sample(2705, 200, 200)
+        self.ns["on_break_warning"](alert)
+        self.drain_ui()
+        self.ns["on_break_warning_clear"]({"route_key": alert["route_key"]})
+        self.drain_ui()
+        self.assertIsNone(self.break_state["win"])
+        self.assertIsNone(self.break_state["alert"])
+        self.assertIsNone(self.break_state["received_at"])
+        self.assertEqual(self.break_state["deadline"], 0)
+        self.ns["checkin_timer"].reset.assert_not_called()
+        self.ns["play_break_alert"].assert_called_once()
 
 
 if __name__ == "__main__":
