@@ -7,7 +7,7 @@ import tkinter as tk
 
 from activity_countdown import label
 
-ALPHA = 0.38
+ALPHA = 0.20  # Background: 80% transparent; digits remain fully opaque.
 BACKGROUND = "#142238"
 TRANSPARENT = "#010203"
 NORMAL_COLOR = "#FFF3A3"
