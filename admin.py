@@ -18,6 +18,9 @@ import socketio
 import prefs    # 💾 เก็บค่าที่ผู้ใช้เลือกไว้ (การเรียงห้อง ฯลฯ)
 import theme    # 🎨 ระบบธีม มืด/สว่าง
 import updater  # 🔄 ระบบอัพเดทโปรแกรมจาก GitHub Releases
+from admin_groups_preview import open_manager
+from room_group_target import selected_target, target_is_current
+
 import tray     # ถาดไอคอนแอดมิน; ไม่ตั้งเปิดอัตโนมัติหรือสร้าง mutex
 
 SILENT_UPDATE = updater.is_silent_update_launch()
@@ -422,6 +425,50 @@ theme_btn = tk.Button(_update_bar, text="", font=F_SMALL, bg=C["bg"], fg=C["mute
                       relief="flat", bd=0, cursor="hand2", command=lambda: toggle_theme())
 theme_btn.pack(side="left", padx=(14, 0))
 theme_btn.config(text=_theme_label())
+
+
+def open_department_manager():
+    update_admin_name()
+    selected = member_tree.selection()
+    if not state.get("room") or len(selected) != 1:
+        messagebox.showinfo("จับคู่กลุ่ม Telegram รายบุคคล",
+                            "เข้าห้องตามปกติ แล้วคลิกขวาที่ชื่อพนักงาน\nเลือก ‘จับคู่กลุ่ม Telegram’ เพื่อตั้งค่าเฉพาะคนนั้น",
+                            parent=root)
+        return
+    open_member_groups(selected[0])
+
+
+def open_member_groups(sid, expected=None):
+    update_admin_name()
+    person = selected_target(state, sid)
+    if person is None or (expected is not None and person != expected):
+        messagebox.showwarning("กรุณาเลือกพนักงานอีกครั้ง",
+                               "รายชื่อหรือห้องเปลี่ยนไป หรือมีชื่อซ้ำ\nกรุณาคลิกขวาที่พนักงานในห้องปัจจุบันอีกครั้ง",
+                               parent=root)
+        return
+    try:
+        return open_manager(root, admin_name=state.get("admin_name", ""), person=person,
+                            can_save=lambda target=person: target_is_current(state, target))
+    except (OSError, ValueError) as exc:
+        messagebox.showerror("เปิดการตั้งค่ากลุ่มไม่สำเร็จ", str(exc), parent=root)
+
+
+groups_btn = tk.Button(_update_bar, text="ตั้งค่ากลุ่มรายบุคคล", font=F_SMALL,
+                       bg=C["bg"], fg=C["gold_light"], activebackground=C["panel"],
+                       activeforeground=C["gold"], relief="flat", bd=0, cursor="hand2",
+                       command=open_department_manager)
+groups_btn.pack(side="left", padx=(16, 0))
+
+
+def open_telegram_connection():
+    from admin_group_registry import open_registry
+    return open_registry(root)
+
+
+telegram_btn = tk.Button(_update_bar, text="บัญชี Telegram / เพิ่มกลุ่ม", font=F_SMALL,
+                         bg=C["bg"], fg=C["gold_light"], activebackground=C["panel"],
+                         relief="flat", bd=0, cursor="hand2", command=open_telegram_connection)
+telegram_btn.pack(side="left", padx=(12, 0))
 
 
 def _restyle_tables():
@@ -1281,6 +1328,31 @@ def export_history_zip(records):
 
 room_tree.bind("<Double-1>", enter_room_on_double_click)
 member_tree.bind("<Double-1>", lambda e: check_selected())
+def member_group_menu(event):
+    # A right click always targets its row, never another multi-selection.
+    if member_tree.identify_region(event.x, event.y) not in ("tree", "cell"):
+        return "break"
+    sid = member_tree.identify_row(event.y)
+    person = selected_target(state, sid)
+    if person is None:
+        return "break"
+    member_tree.selection_set(sid)
+    member_tree.focus(sid)
+    previous = state.pop("group_context_menu", None)
+    if previous is not None:
+        previous.destroy()
+    menu = tk.Menu(root, tearoff=False, font=F_NORMAL)
+    state["group_context_menu"] = menu
+    menu.add_command(label=f"จับคู่กลุ่ม Telegram ให้ {person['name']}",
+                     command=lambda target=person: open_member_groups(target["identity"], target))
+    try:
+        menu.tk_popup(event.x_root, event.y_root)
+    finally:
+        menu.grab_release()
+    return "break"
+
+
+member_tree.bind("<Button-3>", member_group_menu)
 new_room_entry.bind("<Return>", lambda e: create_room())
 
 
@@ -1522,6 +1594,7 @@ def disconnect():
         if shutdown_event.is_set():
             return
         state["connected"] = False
+        state["members_cache"] = None  # Reject stale targets after reconnect.
         shown = state["last_url"] or "เซิร์ฟเวอร์"
         addr_label.config(text=f"📍 {shown}  •  ⚠️ หลุดการเชื่อมต่อ กำลังต่อใหม่...")
     root.after(0, _apply)
@@ -1548,6 +1621,7 @@ def connect():
     def _apply():
         if shutdown_event.is_set():
             return
+        state["members_cache"] = None  # Wait for fresh roster before group edits.
         state["connected"] = True
         shown = state["last_url"] or f"{MY_IP}:{PORT}"
         addr_label.config(text=f"📍 เซิร์ฟเวอร์: {shown}  •  ✅ เชื่อมต่อแล้ว")
