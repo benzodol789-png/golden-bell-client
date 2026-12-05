@@ -11,7 +11,6 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
-import checkin_countdown
 
 
 CLIENT_ROOT = Path(__file__).resolve().parents[1]
@@ -51,7 +50,7 @@ class EmployeeReminderTests(unittest.TestCase):
         self.tk.Label.side_effect = lambda *args, **kwargs: Mock()
         self.clock = SimpleNamespace(time=lambda: 1000.0, monotonic=lambda: 200.0,
                                      strftime=lambda fmt: "2026-11-13")
-        self.state = {"connected": True, "room": "Room A", "name": "Employee", "popup": None,
+        self.state = {"room": "Room A", "name": "Employee", "popup": None,
                       "members_cache": {"room": "Room A"}, "confirm_waiting": False}
         self.checkin_state = {"win": None, "img": None, "alert": None,
                               "acked": None, "cleared": None, "seen": {}}
@@ -63,8 +62,6 @@ class EmployeeReminderTests(unittest.TestCase):
         self.stop_alert = Mock()
         self.ns = {
             "root": self.root, "tk": self.tk, "math": math, "time": self.clock,
-            "checkin_countdown": checkin_countdown, "checkin_clock": checkin_countdown.ServerClock(),
-            "source_scope": checkin_countdown.SourceScope(), "checkin_sync": {"generation": 1},
             "state": self.state, "checkin_state": self.checkin_state,
             "autojoin": self.autojoin, "status_info": self.status_info,
             "play_checkin_alert": self.play_checkin, "stop_checkin_alert": self.stop_checkin,
@@ -221,7 +218,6 @@ class EmployeeReminderTests(unittest.TestCase):
         self.call("show_checkin_popup", self.alert())
         self.call("close_checkin_popup", acked=True)
         self.call("on_checkin_alert_clear", {"round": 1})
-        self.drain_ui()
         self.assertEqual(self.checkin_state["cleared"], {"round": 1, "at": 1000.0})
         self.assertIsNone(self.checkin_state["win"])
         self.assertEqual(self.play_checkin.call_count, 1)

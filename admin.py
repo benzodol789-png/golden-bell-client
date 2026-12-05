@@ -18,11 +18,8 @@ import socketio
 import prefs    # 💾 เก็บค่าที่ผู้ใช้เลือกไว้ (การเรียงห้อง ฯลฯ)
 import theme    # 🎨 ระบบธีม มืด/สว่าง
 import updater  # 🔄 ระบบอัพเดทโปรแกรมจาก GitHub Releases
-import tray     # ถาดไอคอนแอดมิน; ไม่ตั้งเปิดอัตโนมัติหรือสร้าง mutex
 
 updater.cleanup_old()  # ลบไฟล์ .old ที่ค้างจากการอัพเดทรอบก่อน
-
-START_HIDDEN = "--tray" in sys.argv[1:]
 
 APP_NAME = "กระดิ่งทอง มรณะ"
 
@@ -274,8 +271,6 @@ STATUS_TH = {
 
 # ========== หน้าต่างหลัก ==========
 root = tk.Tk()
-if START_HIDDEN:
-    root.withdraw()
 root.title(f"🔔 {APP_NAME} — แอดมิน")
 root.resizable(True, True)  # ขนาดจริงคำนวณจากเนื้อหาใน refit()
 root.configure(bg=C["bg"])
@@ -287,11 +282,9 @@ except:
     _icon = None
 
 sio = socketio.Client(reconnection=True, reconnection_attempts=0, reconnection_delay=1)
-shutdown_event = threading.Event()
 state = {"connected": False, "room": None, "rooms": [], "members": [],
          "manual_ip": "", "last_url": "", "worker_running": False, "watchdog": False,
-         "admin_name": "", "connection_generation": 0, "joined_generation": None,
-         "join_target": None, "room_ready": False}  # ✅ เพิ่มชื่อแอดมิน
+         "admin_name": ""}  # ✅ เพิ่มชื่อแอดมิน
 
 # ---------- ส่วนหัว ----------
 header = tk.Frame(root, bg=C["panel"], height=86)
@@ -651,32 +644,6 @@ def require_connection():
     return True
 
 
-def _clear_member_rows(clear_pending=True):
-    state["room_ready"] = False
-    state["members_cache"] = None
-    status_info["people"] = {}
-    member_tree.delete(*member_tree.get_children())
-    if clear_pending:
-        state.pop("pending_room_state", None)
-        state.pop("pending_member_status", None)
-
-
-def _room_action_current(room, generation):
-    data = state.get("members_cache") or {}
-    return (state.get("connected") and state.get("room_ready")
-            and state.get("connection_generation", 0) == generation
-            and state.get("joined_generation") == generation
-            and state.get("room") == room and state.get("join_target") == room
-            and data.get("room") == room)
-
-
-def require_room_ready():
-    if _room_action_current(state.get("room"), state.get("connection_generation", 0)):
-        return True
-    messagebox.showwarning("⚠️ รอรายชื่อสมาชิก", "กำลังเข้าห้องหรือโหลดรายชื่อใหม่ กรุณารอสักครู่แล้วเลือกสมาชิกอีกครั้ง")
-    return False
-
-
 def create_room():
     if not require_connection():
         return
@@ -684,9 +651,6 @@ def create_room():
     if not name:
         messagebox.showwarning("⚠️ แจ้งเตือน", "กรุณาใส่ชื่อห้อง")
         return
-    state["join_target"] = name
-    state["joined_generation"] = None
-    _clear_member_rows()
     sio.emit("create_room", name)
 
 
@@ -697,23 +661,7 @@ def enter_selected_room():
     if not sel:
         messagebox.showwarning("⚠️ แจ้งเตือน", "กรุณาเลือกห้องจากตารางก่อน")
         return
-    room = room_tree.item(sel[0], "values")[0]
-    state["join_target"] = room
-    state["joined_generation"] = None
-    _clear_member_rows()
-    sio.emit("join_room_admin", room)
-
-
-def enter_room_on_double_click(event):
-    if room_tree.identify_region(event.x, event.y) not in ("cell", "tree"):
-        return
-    row = room_tree.identify_row(event.y)
-    if not row:
-        return
-    room_tree.selection_set(row)
-    room_tree.focus(row)
-    enter_selected_room()
-    return "break"
+    sio.emit("join_room_admin", room_tree.item(sel[0], "values")[0])
 
 
 def delete_selected_room():
@@ -732,8 +680,6 @@ def delete_selected_room():
 def leave_room():
     if not require_connection():
         return
-    state["joined_generation"] = None
-    _clear_member_rows()
     sio.emit("leave_room")
 
 
@@ -753,8 +699,6 @@ def check_selected():
         return
     if not require_admin_name("เรียกเช็คชื่อ"):
         return
-    if not require_room_ready():
-        return
     sel = member_tree.selection()
     if not sel:
         messagebox.showwarning("⚠️ แจ้งเตือน", "กรุณาเลือกพนักงานที่จะเช็คชื่อก่อน")
@@ -765,48 +709,11 @@ def check_selected():
         messagebox.showwarning("⚠️ แจ้งเตือน", "คนที่เลือกหลุดการเชื่อมต่ออยู่ — เรียกไม่ได้\n"
                                              "กลับเข้าห้องเมื่อไหร่ ป๊อปอัพจะขึ้นเองและนับเวลาต่อ")
         return
-    rows = {m["sid"]: m for m in state["members_cache"].get("members", [])}
-    if any(sid not in rows for sid in sel):
-        messagebox.showwarning("⚠️ รายชื่อเปลี่ยนแล้ว", "กรุณาเลือกพนักงานจากรายชื่อปัจจุบันอีกครั้ง")
-        return
     # ✅ แอดมินไม่มีเสียง เฉพาะพนักงานเท่านั้นที่ได้ยินเสียงแจ้ง
-    room, generation = state["room"], state.get("connection_generation", 0)
-    set_status("⏳ กำลังส่งคำขอเช็คชื่อ รอผลจากเซิร์ฟเวอร์...", C["amber"])
     for sid in sel:
-        _send_check(sid, room, generation)
-
-
-def _send_check(sid, room, generation):
-    if not _room_action_current(room, generation):
-        return
-    done = {"ack": False}
-
-    def on_ack(*args):
-        done["ack"] = True
-        result = args[0] if args and isinstance(args[0], dict) else {}
-
-        def apply():
-            if not _room_action_current(room, generation):
-                return
-            if result.get("ok"):
-                set_status("🔔 เซิร์ฟเวอร์รับคำขอแล้ว — รอพนักงานกดยืนยัน", C["amber"])
-            elif result.get("ok") is False:
-                messagebox.showwarning("⚠️ เรียกไม่สำเร็จ", result.get("msg") or "กรุณาตรวจรายชื่อแล้วเลือกใหม่")
-                set_status("เรียกไม่สำเร็จ — ตรวจรายชื่อปัจจุบันก่อนลองใหม่", C["red"])
-            else:
-                set_status("ส่งคำขอแล้ว แต่เซิร์ฟเวอร์ยังไม่ยืนยันผล — ตรวจสถานะสมาชิกก่อนลองซ้ำ", C["amber"])
-        root.after(0, apply)
-
-    def on_timeout():
-        if not done["ack"] and _room_action_current(room, generation):
-            set_status("ยังไม่ได้รับผลการเรียก — ตรวจสถานะสมาชิกก่อนลองซ้ำ", C["red"])
-
-    try:
-        sio.emit("check_member", {"target_sid": sid, "checker_name": state.get("admin_name", ""),
-                                  "room": room, "ack": True}, callback=on_ack)
-        root.after(8000, on_timeout)
-    except Exception:
-        set_status("ส่งคำขอไม่สำเร็จ — รอเชื่อมต่อใหม่และตรวจรายชื่อ", C["red"])
+        # ✅ ส่ง data dict พร้อม target_sid และ checker_name (ชื่อแอดมิน)
+        sio.emit("check_member", {"target_sid": sid, "checker_name": state.get("admin_name", "")})
+    set_status("🔔 ส่งเช็คชื่อแล้ว — รอพนักงานกดยืนยัน", C["amber"])
 
 
 def cancel_selected():
@@ -816,9 +723,6 @@ def cancel_selected():
         return
     if not require_admin_name("ยกเลิกการเรียก"):
         return
-    if not require_room_ready():
-        return
-    room, generation = state["room"], state.get("connection_generation", 0)
     if not state.get("call_timeout"):
         messagebox.showwarning("⚠️ แจ้งเตือน", "เซิร์ฟเวอร์ยังเป็นรุ่นเก่า — ยังยกเลิกการเรียกไม่ได้\n"
                                              "รอสักครู่ให้เซิร์ฟเวอร์อัพเดทก่อน")
@@ -828,7 +732,7 @@ def cancel_selected():
         messagebox.showwarning("⚠️ แจ้งเตือน", "กรุณาเลือกพนักงานที่จะยกเลิกการเรียกก่อน")
         return
     data = state.get("members_cache") or {}
-    rows = {m["sid"]: m for m in (data.get("members") or [])}
+    rows = {m["sid"]: m for m in (data.get("members") or []) + (data.get("offline") or [])}
     # ยกเลิกได้: กำลังรอยืนยัน / หลุดไประหว่างรอ / ขึ้นไม่ตอบไปแล้ว (การเรียกล่าสุด)
     targets = [rows[s] for s in sel if s in rows
                and (rows[s].get("status") in ("pending", "offline")
@@ -844,16 +748,11 @@ def cancel_selected():
                                "(ครั้งนี้จะไม่ถูกบันทึกว่าไม่ตอบ และป๊อปอัพที่เครื่องพนักงานจะปิดเอง)"):
         return
     for m in targets:
-        if not _room_action_current(room, generation):
-            messagebox.showwarning("⚠️ รายชื่อเปลี่ยนแล้ว", "กรุณารอรายชื่อใหม่และเลือกการเรียกที่จะยกเลิกอีกครั้ง")
-            return
-        _send_cancel(m["sid"], m["name"], m.get("call"), room, generation)
+        _send_cancel(m["sid"], m["name"], m.get("call"))
 
 
-def _send_cancel(sid, name, call=None, room=None, generation=None):
+def _send_cancel(sid, name, call=None):
     # รอคำตอบจากเซิร์ฟเวอร์ — ถ้าเงียบ แปลว่าเน็ตสะดุด
-    if not _room_action_current(room, generation):
-        return
     done = {"ack": False}
 
     def on_ack(*args):
@@ -861,8 +760,6 @@ def _send_cancel(sid, name, call=None, room=None, generation=None):
         res = args[0] if args and isinstance(args[0], dict) else {}
 
         def _apply():
-            if not _room_action_current(room, generation):
-                return
             if res.get("ok"):
                 set_status(f"✖ ยกเลิกการเรียก {res.get('name') or name} แล้ว — ไม่นับว่าไม่ตอบ",
                            C["green"])
@@ -871,13 +768,13 @@ def _send_cancel(sid, name, call=None, room=None, generation=None):
         root.after(0, _apply)
 
     def on_timeout():
-        if not done["ack"] and _room_action_current(room, generation):
+        if not done["ack"]:
             set_status(f"⚠️ ยกเลิกการเรียก {name} ไม่สำเร็จ — ติดต่อเซิร์ฟเวอร์ไม่ได้ ลองใหม่อีกครั้ง",
                        C["red"])
 
     try:
         sio.emit("cancel_check", {"target_sid": sid, "checker_name": state.get("admin_name", ""),
-                                  "call": call, "room": room},
+                                  "call": call},
                  callback=on_ack)
         root.after(8000, on_timeout)
     except Exception:
@@ -887,8 +784,6 @@ def _send_cancel(sid, name, call=None, room=None, generation=None):
 def _selected_manage_members(action):
     """จับรายชื่อที่เลือกจากห้องปัจจุบัน ก่อนเปิดหน้าต่างยืนยันหรือเลือกห้อง"""
     if not require_connection() or not require_admin_name(action):
-        return None
-    if not require_room_ready():
         return None
     if state.get("member_action_pending"):
         messagebox.showwarning("⚠️ รอสักครู่", "กำลังจัดการสมาชิก กรุณารอผลจากเซิร์ฟเวอร์ก่อน")
@@ -920,7 +815,7 @@ def _member_names_text(members):
 
 def _send_member_action(event, room, members, destination=None):
     """รอ ack ในเธรดแยก ให้ตารางกับปุ่มยังตอบสนองระหว่างรอเซิร์ฟเวอร์"""
-    if not require_connection() or not require_room_ready():
+    if not require_connection():
         return
     if state.get("room") != room:
         messagebox.showwarning("⚠️ ห้องเปลี่ยนแล้ว", "กรุณาเลือกสมาชิกจากห้องปัจจุบันใหม่อีกครั้ง")
@@ -1084,10 +979,12 @@ def open_day_stats():
 
 
 def _fmt_span(sec):
-    """แสดงวินาทีจากระยะเวลาจริงที่เซิร์ฟเวอร์ส่งมา"""
-    sec = max(0, int(sec or 0))
+    """เวลาแบบสั้นให้พอดีช่อง ไม่ล้น — 1 ชม. 19 น. / 35 น. / 5 น. 12 วิ / 45 วิ"""
+    sec = int(sec or 0)
     if sec >= 3600:
-        return f"{sec // 3600} ชม. {sec % 3600 // 60} น. {sec % 60} วิ"
+        return f"{sec // 3600} ชม. {sec % 3600 // 60} น."
+    if sec >= 600:
+        return f"{sec // 60} น."
     if sec >= 60:
         return f"{sec // 60} น. {sec % 60} วิ"
     return f"{sec} วิ"
@@ -1353,7 +1250,6 @@ def export_history_zip(records):
                 pass
 
 
-room_tree.bind("<Double-1>", enter_room_on_double_click)
 member_tree.bind("<Double-1>", lambda e: check_selected())
 new_room_entry.bind("<Return>", lambda e: create_room())
 
@@ -1417,26 +1313,10 @@ status_info = {"people": {}, "round": 1}  # ข้อมูลล่าสุด
 
 
 def _fmt_dur(seconds):
-    seconds = max(0, int(seconds or 0))
+    seconds = int(seconds or 0)
     if seconds >= 3600:
-        return f"{seconds // 3600} ชม. {seconds % 3600 // 60} น. {seconds % 60} วิ"
-    return f"{seconds // 60} น. {seconds % 60} วิ" if seconds >= 60 else f"{seconds} วิ"
-
-
-def _attendance_round(info):
-    """Use the person's announced round; older servers keep the room fallback."""
-    if "attendance_current_round" in info:
-        current = info["attendance_current_round"]
-        return current if type(current) is int and 0 <= current <= 3 else 0
-    current = status_info.get("round")
-    return current if type(current) is int and 1 <= current <= 3 else 1
-
-
-def _attendance_heading():
-    if any(isinstance(info, dict) and "attendance_current_round" in info
-           for info in status_info["people"].values()):
-        return "🔔 เช็คชื่อ (รอบของแต่ละคน)"
-    return f"🔔 เช็คชื่อ (รอบ {status_info['round']})"
+        return f"{seconds // 3600} ชม. {seconds % 3600 // 60} น."
+    return f"{seconds // 60} นาที" if seconds >= 60 else f"{seconds} วิ"
 
 
 def _rounds_cell(info):
@@ -1448,9 +1328,9 @@ def _rounds_cell(info):
     if rounds[0] in ("offshift", "holiday", "dayoff"):
         return None, {"offshift": "ไม่ใช่กะนี้", "holiday": "วันหยุด",
                       "dayoff": "วันหยุด (ลา)"}[rounds[0]]
-    cur = _attendance_round(info)
+    cur = status_info["round"]
     times = info.get("times") or []
-    at = times[cur - 1] if cur and len(times) >= cur else ""
+    at = times[cur - 1] if len(times) >= cur else ""
     return _dots_image(rounds), ("  " + at if at else "")
 
 
@@ -1491,21 +1371,15 @@ def on_do_update(data=None):
 
 @sio.on("members_status")
 def on_members_status(data):
-    generation = state.get("connection_generation", 0)
-    root.after(0, _apply_member_status, data, generation)
-
-
-def _apply_member_status(data, generation):
-    if (generation != state.get("connection_generation", 0) or not state.get("connected")
-            or data.get("room") != state.get("join_target")):
-        return
-    if not _room_action_current(data.get("room"), generation):
-        state["pending_member_status"] = data
-        return
-    status_info["people"] = data.get("people") or {}
-    status_info["round"] = data.get("current_round") or 1
-    member_tree.heading("#0", text=_attendance_heading())
-    render_members(state["members_cache"])
+    def _apply():
+        if data.get("room") != state["room"]:
+            return
+        status_info["people"] = data.get("people") or {}
+        status_info["round"] = data.get("current_round") or 1
+        member_tree.heading("#0", text=f"🔔 เช็คชื่อ (รอบ {status_info['round']})")
+        if state.get("members_cache"):
+            render_members(state["members_cache"])
+    root.after(0, _apply)
 
 
 def render_members(data):
@@ -1515,11 +1389,15 @@ def render_members(data):
     state["members_cache"] = data  # เก็บไว้วาดใหม่ตอนข้อมูลสถานะอัปเดต
     selected = set(member_tree.selection())
     member_tree.delete(*member_tree.get_children())
-    for m in data["members"]:
-        label, tag = STATUS_TH.get(m["status"], (m["status"], "muted"))
-        if m["status"] == "pending" and m.get("deadline"):
-            label = _pending_label(m)
-        elapsed = f"{m['elapsed']} วิ" if m.get("elapsed") else "—"
+    for m in data["members"] + (data.get("offline") or []):
+        if m.get("offline"):
+            label, tag = _pending_label(m), "muted"
+            elapsed = "—"
+        else:
+            label, tag = STATUS_TH.get(m["status"], (m["status"], "muted"))
+            if m["status"] == "pending" and m.get("deadline"):
+                label = _pending_label(m)
+            elapsed = f"{m['elapsed']} วิ" if m.get("elapsed") else "—"
         dots_img, rounds_txt, act_txt, over, today_txt = _status_cells(m["name"])
         member_tree.insert("", "end", iid=m["sid"],
                            text=rounds_txt, image=dots_img or "",
@@ -1533,11 +1411,7 @@ def render_members(data):
 # ========== เหตุการณ์จากเซิร์ฟเวอร์ ==========
 @sio.on("rooms_updated")
 def on_rooms(data):
-    generation = state.get("connection_generation", 0)
-    def apply():
-        if generation == state.get("connection_generation", 0) and state.get("connected"):
-            render_rooms(data)
-    root.after(0, apply)
+    root.after(0, render_rooms, data)
 
 
 def _pending_label(m):
@@ -1553,8 +1427,8 @@ def _tick_countdown():
     try:
         if state["room"]:
             data = state.get("members_cache") or {}
-            for m in (data.get("members") or []):
-                if m.get("status") == "pending" and m.get("deadline") \
+            for m in (data.get("members") or []) + (data.get("offline") or []):
+                if (m.get("status") == "pending" or m.get("offline")) and m.get("deadline") \
                         and member_tree.exists(m["sid"]):
                     member_tree.set(m["sid"], "status", _pending_label(m))
     finally:
@@ -1565,77 +1439,35 @@ def _tick_countdown():
 def on_room_state(data):
     # เซิร์ฟเวอร์บอก "เหลือกี่วินาที" มา — แปลงเป็นเวลาสิ้นสุดบนนาฬิกาเครื่องนี้ทันทีที่ได้รับ
     # (ข้อมูลชุดนี้ถูกเก็บไว้วาดซ้ำตอนสถานะอัปเดต ถ้าเก็บเป็นวินาทีที่เหลือ ตัวนับจะเด้งกลับ)
-    generation = state.get("connection_generation", 0)
     now = time.monotonic()
     for m in data.get("members") or []:
         if m.get("missed"):  # เซิร์ฟเวอร์ส่ง "wait" ไว้ให้โปรแกรมรุ่นเก่า — รุ่นนี้แสดงว่าไม่ตอบ
             m["status"] = "no_response"
         if m.get("left") is not None:
             m["deadline"] = now + m["left"]
+    for m in data.get("offline") or []:
+        m.update(offline=True, status="offline", deadline=now + (m.get("left") or 0))
 
-    root.after(0, _apply_room_state, data, generation)
-
-
-def _apply_room_state(data, generation):
-    if (generation != state.get("connection_generation", 0) or not state.get("connected")
-            or data.get("room") != state.get("join_target")):
-        return
-    revision = data.get("revision")
-    if revision is not None:
-        if type(revision) is not int or revision < 1:
-            return
-        revisions = state.setdefault("room_revisions", {})
-        room = data["room"]
-        if revision < revisions.get(room, 0):
-            return
-        revisions.pop(room, None)
-        revisions[room] = revision
-        if len(revisions) > 128:
-            revisions.pop(next(iter(revisions)))
-    if state.get("joined_generation") != generation or data.get("room") != state.get("room"):
-        # Socket.IO dispatches packets on separate threads; keep the early snapshot
-        # until its matching join is applied, without enabling actions prematurely.
-        state["pending_room_state"] = data
-        return
-    state["call_timeout"] = data.get("call_timeout")
-    room_hint.config(text=_room_hint_text(state["call_timeout"]))
-    state["room_ready"] = True
-    render_members(data)
-    pending = state.pop("pending_member_status", None)
-    if pending is not None:
-        _apply_member_status(pending, generation)
+    def _apply():
+        # เซิร์ฟเวอร์รุ่นเก่าไม่ส่ง call_timeout มา = ยังไม่รู้จักการยกเลิก / กติกา 10 นาที
+        state["call_timeout"] = data.get("call_timeout")
+        room_hint.config(text=_room_hint_text(state["call_timeout"]))
+        render_members(data)
+    root.after(0, _apply)
 
 
 @sio.on("joined_room")
 def on_joined(data):
-    generation = state.get("connection_generation", 0)
     def _apply():
-        if (generation != state.get("connection_generation", 0) or not state.get("connected")
-                or (state.get("join_target") is not None and data.get("room") != state["join_target"])):
-            return
-        if _room_action_current(data.get("room"), generation):
-            return  # A duplicate join acknowledgment must not erase its fresh roster.
-        _clear_member_rows(clear_pending=False)
         state["room"] = data["room"]
-        state["join_target"] = data["room"]
-        state["joined_generation"] = generation
         show_room(data["room"])
         set_status(f"✅ เข้าห้อง {data['room']} แล้ว")
-        pending = state.pop("pending_room_state", None)
-        if pending is not None:
-            _apply_room_state(pending, generation)
     root.after(0, _apply)
 
 
 @sio.on("left_room")
 def on_left(_):
-    generation = state.get("connection_generation", 0)
     def _apply():
-        if generation != state.get("connection_generation", 0):
-            return
-        _clear_member_rows()
-        state["joined_generation"] = None
-        state["join_target"] = None
         state["room"] = None
         show_lobby()
         set_status("ออกจากห้องแล้ว")
@@ -1654,19 +1486,8 @@ def on_history(data):
 
 @sio.event
 def disconnect():
-    if shutdown_event.is_set():
-        return
-    state["connection_generation"] = state.get("connection_generation", 0) + 1
-    generation = state["connection_generation"]
-    state["room_revisions"] = {}
-    state["connected"] = False
-    state["room_ready"] = False
-    state["joined_generation"] = None
-    state["members_cache"] = None
     def _apply():
-        if shutdown_event.is_set() or generation != state.get("connection_generation", 0):
-            return
-        _clear_member_rows()
+        state["connected"] = False
         shown = state["last_url"] or "เซิร์ฟเวอร์"
         addr_label.config(text=f"📍 {shown}  •  ⚠️ หลุดการเชื่อมต่อ กำลังต่อใหม่...")
     root.after(0, _apply)
@@ -1678,8 +1499,6 @@ def disconnect():
 
 @sio.event
 def connect_error(data):
-    if shutdown_event.is_set():
-        return
     # เซิร์ฟเวอร์ปฏิเสธพร้อมเหตุผล (เช่น รหัสเข้าระบบไม่ตรง) — ต้องบอกความจริง ไม่ใช่ "หาไม่เจอ"
     msg = data.get("message") if isinstance(data, dict) else (data if isinstance(data, str) else "")
     if msg:
@@ -1688,19 +1507,7 @@ def connect_error(data):
 
 @sio.event
 def connect():
-    if shutdown_event.is_set():
-        return
-    state["connection_generation"] = state.get("connection_generation", 0) + 1
-    generation = state["connection_generation"]
-    state["room_revisions"] = {}
-    state["room_ready"] = False
-    state["joined_generation"] = None
-    state["join_target"] = state.get("room")
-    state["members_cache"] = None
     def _apply():
-        if shutdown_event.is_set() or generation != state.get("connection_generation", 0):
-            return
-        _clear_member_rows()
         state["connected"] = True
         shown = state["last_url"] or f"{MY_IP}:{PORT}"
         addr_label.config(text=f"📍 เซิร์ฟเวอร์: {shown}  •  ✅ เชื่อมต่อแล้ว")
@@ -1742,32 +1549,25 @@ def candidate_urls():
 
 
 def connect_worker():
-    if shutdown_event.is_set():
-        return
     if state.get("worker_running"):
         return  # มีตัวสแกนทำงานอยู่แล้ว
     state["worker_running"] = True
     try:
-        while not shutdown_event.is_set() and not sio.connected:
+        while not sio.connected:
             for url in candidate_urls():
-                if shutdown_event.is_set() or sio.connected:
+                if sio.connected:
                     return
                 try:
                     root.after(0, set_status, f"🔍 กำลังเชื่อมต่อ: {url}")
                     state["last_url"] = url
                     sio.connect(url, auth={"code": ACCESS_CODE}, wait_timeout=10)
-                    if shutdown_event.is_set():
-                        sio.disconnect()  # Exit may have begun while connect was in flight.
                     return
                 except Exception:
                     continue
-            if shutdown_event.is_set():
-                return
             root.after(0, set_status,
                        "❌ ยังไม่พบเซิร์ฟเวอร์ — เปิดโปรแกรมเซิร์ฟเวอร์ก่อน หรือใส่ IP/ลิงก์ในช่องด้านล่าง (กำลังลองใหม่อัตโนมัติ...)",
                        C["red"])
-            if shutdown_event.wait(3):
-                return
+            time.sleep(3)
     except Exception:
         pass  # หน้าต่างถูกปิดระหว่างรอ — จบ thread เงียบ ๆ
     finally:
@@ -1777,9 +1577,8 @@ def connect_worker():
 def reconnect_watchdog():
     # เปิดโอกาสให้ไลบรารีต่อ URL เดิมก่อน — ถ้าไม่สำเร็จ หยุดมันแล้วกลับไปสแกนทุกช่องทาง
     try:
-        if shutdown_event.wait(12):
-            return
-        if not shutdown_event.is_set() and not sio.connected:
+        time.sleep(12)
+        if not sio.connected:
             try:
                 sio.shutdown()
             except Exception:
@@ -1791,85 +1590,6 @@ def reconnect_watchdog():
         state["watchdog"] = False
 
 
-tray_icon = tray.Tray(resource_path("logo.ico"), f"🔔 {APP_NAME} — แอดมิน")
-_apply_and_restart = updater.apply_and_restart
-
-
-def apply_admin_update(new_path):
-    # A swap queued before Exit must not reopen the app during network cleanup.
-    if not shutdown_event.is_set():
-        return _apply_and_restart(new_path)
-
-
-def show_window():
-    if shutdown_event.is_set():
-        return
-    state["hidden"] = False
-    root.deiconify()
-    root.lift()
-    try:
-        root.focus_force()
-    except Exception:
-        pass
-
-
-def hide_window():
-    """Close hides the admin UI while its room and network connection stay alive."""
-    if shutdown_event.is_set():
-        return
-    state["hidden"] = bool(tray_icon.running)
-    if not tray_icon.running:
-        root.iconify()  # Keep a taskbar entry when the tray cannot be created.
-        return
-    root.withdraw()
-    if not state.get("tray_hint"):
-        state["tray_hint"] = True
-        tray_icon.notify("แอดมินยังทำงานอยู่ — คลิกไอคอนกระดิ่งเพื่อเปิด หรือคลิกขวาเพื่อออก",
-                         f"{APP_NAME} — แอดมิน")
-
-
-def _disconnect_and_close():
-    # Keep Tk responsive while Socket.IO waits for its background threads.
-    try:
-        sio.shutdown()
-    except Exception:
-        try:
-            sio.disconnect()
-        except Exception:
-            pass
-    finally:
-        try:
-            root.after(0, root.destroy)
-        except Exception:
-            pass
-
-
-def quit_app():
-    if shutdown_event.is_set():
-        return
-    shutdown_event.set()
-    sio.reconnection = False
-    state["connected"] = False
-    tray_icon.stop()
-    threading.Thread(target=_disconnect_and_close, daemon=True).start()
-
-
-def setup_tray():
-    updater.apply_and_restart = apply_admin_update
-    root.protocol("WM_DELETE_WINDOW", hide_window)
-    tray_icon.start([
-        ("เปิดหน้าต่างแอดมิน", lambda: root.after(0, show_window), {"default": True}),
-        None,
-        ("ออกจากโปรแกรมแอดมิน", lambda: root.after(0, quit_app)),
-    ])
-    updater.before_restart.append(tray_icon.hide_now)
-    updater.restart_failed.append(tray_icon.show_again)
-    updater.restart_args = lambda: ["--tray"] if state.get("hidden") else []
-    if START_HIDDEN:
-        hide_window()
-
-
-setup_tray()
 init_sound()
 show_lobby()
 _tick_countdown()
@@ -1885,10 +1605,7 @@ updater.watch_for_updates(root, "golden-bell-admin.exe", set_status,
                               for m in ((state.get("members_cache") or {}).get("members") or [])))
 root.mainloop()
 
-shutdown_event.set()
-sio.reconnection = False
-tray_icon.stop()
 try:
-    sio.shutdown()
+    sio.disconnect()
 except:
     pass

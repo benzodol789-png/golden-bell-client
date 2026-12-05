@@ -17,7 +17,6 @@ FUNCTIONS = {
     "require_connection", "require_admin_name", "_selected_manage_members",
     "_member_names_text", "_send_member_action", "kick_selected_members",
     "move_selected_members", "render_members",
-    "require_room_ready", "_room_action_current",
 }
 
 
@@ -78,8 +77,6 @@ class RoomControlsTests(unittest.TestCase):
         ]
         self.state = {
             "connected": True, "room": "Source", "admin_name": "Admin",
-            "connection_generation": 1, "joined_generation": 1,
-            "join_target": "Source", "room_ready": True,
             "rooms": [{"name": name} for name in ("Source", "Room B", "Room C")],
             "members_cache": {"room": "Source", "admins": 1,
                               "members": copy.deepcopy(self.members)},
@@ -158,19 +155,6 @@ class RoomControlsTests(unittest.TestCase):
         self.messagebox.showwarning.assert_called_once()
         self.messagebox.askyesno.assert_not_called()
         self.thread.assert_not_called()
-
-    def test_render_members_ignores_offline_rows(self):
-        data = {
-            "room": "Source",
-            "admins": 1,
-            "members": copy.deepcopy(self.members),
-            "offline": [{"sid": "orphan:1", "name": "Disconnected", "offline": True,
-                         "status": "offline"}],
-        }
-        self.call("render_members", data)
-        self.assertNotIn("orphan:1", self.tree.rows)
-        self.assertIn("m1", self.tree.rows)
-        self.assertIn("m2", self.tree.rows)
 
     def test_members_cache_from_another_room_is_rejected(self):
         self.state["members_cache"]["room"] = "Old room"
