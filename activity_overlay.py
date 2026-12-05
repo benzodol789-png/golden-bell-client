@@ -1,4 +1,4 @@
-"""Noninteractive activity HUD; no sockets, popups, focus requests or audio."""
+"""Activity HUD with click-through timing and a no-activate dismiss control."""
 import ctypes
 from ctypes import wintypes
 import sys
@@ -102,13 +102,13 @@ class _WindowsPlatform:
         handle = window.winfo_id()
         return self.user32.GetAncestor(handle, 2) or handle
 
-    def configure(self, window, alpha=ALPHA, color_key=None):
+    def configure(self, window, alpha=ALPHA, color_key=None, click_through=True):
         if self.user32 is None:
             return False  # Never expose an input-blocking fallback HUD.
         handle = self.handle(window)
         style = self.get_style(handle, -20)
-        # Layered + transparent hit-testing + no activation + no taskbar entry.
-        wanted = (style | 0x80000 | 0x20 | 0x08000000 | 0x80) & ~0x40000
+        wanted = (style | 0x80000 | 0x08000000 | 0x80) & ~0x40000
+        wanted = wanted | 0x20 if click_through else wanted & ~0x20
         ctypes.set_last_error(0)
         result = self.set_style(handle, -20, wanted)
         if result == 0 and ctypes.get_last_error():
@@ -154,8 +154,10 @@ class ActivityOverlay:
         self.after_id = None
         self.last_layout_at = None
         self.geometry = None
+        self.dismiss_geometry = None
         self.scale = None
         self.last_text = None
+        self.dismissed_event_id = None
         self.display_text = ""
         self.native = _WindowsPlatform()
         self.background = tk.Toplevel(root, takefocus=False)
@@ -188,6 +190,19 @@ class ActivityOverlay:
         self.detail = tk.Canvas(self.window, background=TRANSPARENT, takefocus=False, highlightthickness=0,
                                 borderwidth=0)
         self.detail.pack(fill="x", pady=(3, 0))
+        self.dismiss_window = tk.Toplevel(root, takefocus=False)
+        self.dismiss_window.withdraw()
+        self.dismiss_window.overrideredirect(True)
+        self.dismiss_window.configure(background="#24354D")
+        self.dismiss_window.attributes("-alpha", 1.0)
+        self.dismiss_window.attributes("-topmost", True)
+        self.dismiss_window.protocol("WM_DELETE_WINDOW", self.dismiss)
+        self.dismiss_button = tk.Button(
+            self.dismiss_window, text="×", command=self.dismiss, takefocus=False,
+            borderwidth=0, relief="flat", font=("Segoe UI", 13, "bold"),
+            foreground="#FFFFFF", background="#24354D",
+            activeforeground="#FFFFFF", activebackground="#324964")
+        self.dismiss_button.pack(fill="both", expand=True)
         self._schedule()
 
     def _schedule(self):
@@ -202,7 +217,7 @@ class ActivityOverlay:
             self._schedule()
 
     def _hide(self):
-        for window in (self.window, self.background):
+        for window in (self.dismiss_window, self.window, self.background):
             try:
                 window.withdraw()
             except tk.TclError:
@@ -222,6 +237,13 @@ class ActivityOverlay:
         self._hide()
         self.last_text = None
 
+    def dismiss(self):
+        view = self.model.view(time.monotonic())
+        event_id = view.get("event_id")
+        if event_id:
+            self.dismissed_event_id = event_id
+        self._hide()
+
     def refresh(self):
         if self.closed:
             return
@@ -232,8 +254,17 @@ class ActivityOverlay:
             now = time.monotonic()
             view = self.model.view(now)
             if not view["visible"]:
+                if view["phase"] == "idle":
+                    self.dismissed_event_id = None
                 self._hide()
                 return
+            event_id = view.get("event_id")
+            if event_id == self.dismissed_event_id:
+                self._hide()
+                return
+            if self.dismissed_event_id is not None:
+                self.dismissed_event_id = None
+                self.last_text = None
             if not self.visible or self.last_layout_at is None or now - self.last_layout_at >= 1:
                 placement = self.native.placement(self.root)
                 if placement is None:
@@ -241,27 +272,41 @@ class ActivityOverlay:
                     return
                 work_area, scale = placement
                 geometry = overlay_geometry(work_area, scale)
-                if scale != self.scale:
+                scale_changed = scale != self.scale
+                if scale_changed:
                     self.heading.configure(height=round(23 * scale))
                     self.detail.configure(height=round(18 * scale))
                     self.scale = scale
                     self.last_text = None
-                if geometry != self.geometry:
+                if geometry != self.geometry or scale_changed:
                     for window in (self.background, self.window):
                         window.geometry(f"{geometry[0]}x{geometry[1]}{geometry[2]:+d}{geometry[3]:+d}")
+                    button_size = max(1, min(round(28 * scale), geometry[0], geometry[1]))
+                    button_margin = min(max(2, round(6 * scale)),
+                                        max(0, geometry[0] - button_size),
+                                        max(0, geometry[1] - button_size))
+                    button_geometry = (button_size, button_size,
+                                       geometry[2] + geometry[0] - button_size - button_margin,
+                                       geometry[3] + button_margin)
+                    self.dismiss_window.geometry(
+                        f"{button_size}x{button_size}{button_geometry[2]:+d}{button_geometry[3]:+d}")
+                    self.dismiss_geometry = button_geometry
                     self.counter.configure(height=max(1, min(round(64 * scale), geometry[1] - round(54 * scale))))
                     self.geometry = geometry
                     self.last_text = None
                 self.background.update_idletasks()
                 self.window.update_idletasks()
+                self.dismiss_window.update_idletasks()
                 if (not self.native.configure(self.background, alpha=ALPHA)
-                        or not self.native.configure(self.window, alpha=1.0, color_key=TRANSPARENT)):
+                        or not self.native.configure(self.window, alpha=1.0, color_key=TRANSPARENT)
+                        or not self.native.configure(self.dismiss_window, alpha=1.0, click_through=False)):
                     self._hide()
                     return
-                for window in (self.background, self.window):
+                for window in (self.background, self.window, self.dismiss_window):
                     if not self.visible:
                         window.deiconify()
-                    if not self.native.show(window, geometry):
+                    window_geometry = self.dismiss_geometry if window is self.dismiss_window else geometry
+                    if not self.native.show(window, window_geometry):
                         self._hide()
                         return
                 self.visible, self.last_layout_at = True, now
@@ -292,7 +337,7 @@ class ActivityOverlay:
                 pass
             self.after_id = None
         self.visible = False
-        for window in (self.window, self.background):
+        for window in (self.dismiss_window, self.window, self.background):
             try:
                 window.destroy()
             except tk.TclError:

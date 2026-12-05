@@ -16,12 +16,15 @@ class ActivityOverlayTests(unittest.TestCase):
         self.clock = ServerClock()
         self.clock.sample(1000, 200, 200)
         self.model = ActivityCountdown(self.clock)
-        self.root, self.background, self.window = Mock(), Mock(), Mock()
+        self.root, self.background, self.window, self.dismiss_window = Mock(), Mock(), Mock(), Mock()
+        self.dismiss_button = Mock()
         self.root.after.return_value = "tick"
         self.native = Mock()
         self.native.placement.return_value = ((0, 0, 1920, 1040), 1.0)
         self.native.configure.return_value = self.native.show.return_value = True
-        for target, value in (("tk.Toplevel", Mock(side_effect=(self.background, self.window))),
+        self.button_factory = Mock(return_value=self.dismiss_button)
+        for target, value in (("tk.Toplevel", Mock(side_effect=(self.background, self.window, self.dismiss_window))),
+                              ("tk.Button", self.button_factory),
                               ("tk.Canvas", Mock(side_effect=lambda *a, **k: Mock())),
                               ("_WindowsPlatform", Mock(return_value=self.native)), ("time.monotonic", lambda: self.now)):
             guard = patch.object(activity_overlay, target, value) if "." not in target else patch("activity_overlay." + target, value)
@@ -39,13 +42,30 @@ class ActivityOverlayTests(unittest.TestCase):
         self.now = 201
         self.hud.refresh()
         self.assertEqual(self.hud.display_text, "05:54")
-        for window in (self.background, self.window):
+        for window in (self.background, self.window, self.dismiss_window):
             window.focus_set.assert_not_called()
             window.focus_force.assert_not_called()
             window.grab_set.assert_not_called()
             window.lift.assert_not_called()
         self.native.configure.assert_any_call(self.background, alpha=activity_overlay.ALPHA)
         self.native.configure.assert_any_call(self.window, alpha=1.0, color_key=activity_overlay.TRANSPARENT)
+        self.native.configure.assert_any_call(self.dismiss_window, alpha=1.0, click_through=False)
+        self.assertEqual(self.native.show.call_args_list[-1].args[1], self.hud.dismiss_geometry)
+
+    def test_dismiss_button_hides_only_current_event_and_new_event_reopens_hud(self):
+        self.hud.receive(payload(), 200)
+        self.button_factory.call_args.kwargs["command"]()
+        self.assertFalse(self.hud.visible)
+        self.assertEqual(self.hud.dismissed_event_id, "fixture-360")
+        self.dismiss_window.withdraw.assert_called()
+
+        self.hud.receive(payload(1), 201)
+        self.assertFalse(self.hud.visible)
+        self.hud.receive(hidden(now=1002), 202)
+        self.assertIsNone(self.hud.dismissed_event_id)
+        self.hud.receive(payload(2, event_id="fixture-next"), 203)
+        self.assertTrue(self.hud.visible)
+        self.assertIsNone(self.hud.dismissed_event_id)
 
     def test_hud_keeps_counting_through_stale_updates_and_disconnect_until_return(self):
         self.hud.receive(payload(), 200)
@@ -115,7 +135,7 @@ class ActivityOverlayTests(unittest.TestCase):
         self.assertFalse(self.hud.visible)
         self.background.deiconify.assert_called_once()
         self.window.deiconify.assert_called_once()
-        for window in (self.background, self.window):
+        for window in (self.background, self.window, self.dismiss_window):
             self.assertEqual(window.withdraw.call_count, 2)
 
     def test_foreground_style_failure_never_shows_background_alone(self):
@@ -129,8 +149,8 @@ class ActivityOverlayTests(unittest.TestCase):
     def test_unsupported_color_key_stays_hidden_without_breaking_the_client(self):
         for platform, fails in (("linux", False), ("win32", True)):
             with self.subTest(platform=platform):
-                background, foreground = Mock(), Mock()
-                activity_overlay.tk.Toplevel.side_effect = (background, foreground)
+                background, foreground, dismiss = Mock(), Mock(), Mock()
+                activity_overlay.tk.Toplevel.side_effect = (background, foreground, dismiss)
                 def attributes(name, *values):
                     if fails and name == "-transparentcolor":
                         raise activity_overlay.tk.TclError("unsupported color key")
@@ -161,6 +181,7 @@ class ActivityOverlayTests(unittest.TestCase):
         self.root.after_cancel.assert_called_once_with("tick")
         self.window.destroy.assert_called_once()
         self.background.destroy.assert_called_once()
+        self.dismiss_window.destroy.assert_called_once()
 
 
 class NativePlacementTests(unittest.TestCase):
@@ -192,6 +213,10 @@ class NativePlacementTests(unittest.TestCase):
             for bit in (0x20, 0x08000000, 0x80, 0x80000):
                 self.assertTrue(style & bit)
             self.assertFalse(style & 0x40000)
+            self.assertTrue(native.configure(window, click_through=False))
+            style = api.SetWindowLongPtrW.call_args.args[2]
+            self.assertFalse(style & 0x20)
+            self.assertTrue(style & 0x08000000)
             api.SetLayeredWindowAttributes.assert_called_with(42, 0, round(activity_overlay.ALPHA * 255), 2)
             self.assertTrue(native.configure(window, alpha=1.0, color_key=activity_overlay.TRANSPARENT))
             api.SetLayeredWindowAttributes.assert_called_with(42, 0x030201, 255, 3)
