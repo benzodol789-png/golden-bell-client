@@ -159,6 +159,19 @@ class RoomControlsTests(unittest.TestCase):
         self.messagebox.askyesno.assert_not_called()
         self.thread.assert_not_called()
 
+    def test_render_members_ignores_offline_rows(self):
+        data = {
+            "room": "Source",
+            "admins": 1,
+            "members": copy.deepcopy(self.members),
+            "offline": [{"sid": "orphan:1", "name": "Disconnected", "offline": True,
+                         "status": "offline"}],
+        }
+        self.call("render_members", data)
+        self.assertNotIn("orphan:1", self.tree.rows)
+        self.assertIn("m1", self.tree.rows)
+        self.assertIn("m2", self.tree.rows)
+
     def test_members_cache_from_another_room_is_rejected(self):
         self.state["members_cache"]["room"] = "Old room"
         self.call("move_selected_members")

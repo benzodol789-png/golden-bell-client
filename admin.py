@@ -828,7 +828,7 @@ def cancel_selected():
         messagebox.showwarning("⚠️ แจ้งเตือน", "กรุณาเลือกพนักงานที่จะยกเลิกการเรียกก่อน")
         return
     data = state.get("members_cache") or {}
-    rows = {m["sid"]: m for m in (data.get("members") or []) + (data.get("offline") or [])}
+    rows = {m["sid"]: m for m in (data.get("members") or [])}
     # ยกเลิกได้: กำลังรอยืนยัน / หลุดไประหว่างรอ / ขึ้นไม่ตอบไปแล้ว (การเรียกล่าสุด)
     targets = [rows[s] for s in sel if s in rows
                and (rows[s].get("status") in ("pending", "offline")
@@ -1515,15 +1515,11 @@ def render_members(data):
     state["members_cache"] = data  # เก็บไว้วาดใหม่ตอนข้อมูลสถานะอัปเดต
     selected = set(member_tree.selection())
     member_tree.delete(*member_tree.get_children())
-    for m in data["members"] + (data.get("offline") or []):
-        if m.get("offline"):
-            label, tag = _pending_label(m), "muted"
-            elapsed = "—"
-        else:
-            label, tag = STATUS_TH.get(m["status"], (m["status"], "muted"))
-            if m["status"] == "pending" and m.get("deadline"):
-                label = _pending_label(m)
-            elapsed = f"{m['elapsed']} วิ" if m.get("elapsed") else "—"
+    for m in data["members"]:
+        label, tag = STATUS_TH.get(m["status"], (m["status"], "muted"))
+        if m["status"] == "pending" and m.get("deadline"):
+            label = _pending_label(m)
+        elapsed = f"{m['elapsed']} วิ" if m.get("elapsed") else "—"
         dots_img, rounds_txt, act_txt, over, today_txt = _status_cells(m["name"])
         member_tree.insert("", "end", iid=m["sid"],
                            text=rounds_txt, image=dots_img or "",
@@ -1557,8 +1553,8 @@ def _tick_countdown():
     try:
         if state["room"]:
             data = state.get("members_cache") or {}
-            for m in (data.get("members") or []) + (data.get("offline") or []):
-                if (m.get("status") == "pending" or m.get("offline")) and m.get("deadline") \
+            for m in (data.get("members") or []):
+                if m.get("status") == "pending" and m.get("deadline") \
                         and member_tree.exists(m["sid"]):
                     member_tree.set(m["sid"], "status", _pending_label(m))
     finally:
@@ -1576,8 +1572,6 @@ def on_room_state(data):
             m["status"] = "no_response"
         if m.get("left") is not None:
             m["deadline"] = now + m["left"]
-    for m in data.get("offline") or []:
-        m.update(offline=True, status="offline", deadline=now + (m.get("left") or 0))
 
     root.after(0, _apply_room_state, data, generation)
 
