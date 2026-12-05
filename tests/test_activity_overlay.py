@@ -47,25 +47,23 @@ class ActivityOverlayTests(unittest.TestCase):
         self.native.configure.assert_any_call(self.background, alpha=activity_overlay.ALPHA)
         self.native.configure.assert_any_call(self.window, alpha=1.0, color_key=activity_overlay.TRANSPARENT)
 
-    def test_return_stale_disconnect_and_route_clear_hide_the_hud(self):
-        for operation in ("return", "stale", "disconnect", "route"):
-            with self.subTest(operation=operation):
-                self.now = 200
-                self.hud.clear()
-                self.hud.receive(payload(), 200)
-                if operation == "return":
-                    self.now = 201
-                    self.hud.receive(hidden(), 201)
-                elif operation == "stale":
-                    self.now = 206
-                elif operation == "disconnect":
-                    self.model.disconnect()
-                else:
-                    self.hud.clear()
-                self.hud.refresh()
-                self.assertFalse(self.hud.visible)
-                self.window.withdraw.assert_called()
-                self.background.withdraw.assert_called()
+    def test_hud_keeps_counting_through_stale_updates_and_disconnect_until_return(self):
+        self.hud.receive(payload(), 200)
+        self.now = 206
+        self.hud.refresh()
+        self.assertTrue(self.hud.visible)
+        self.assertEqual(self.hud.display_text, "05:49")
+
+        self.model.disconnect()
+        self.now = 207
+        self.hud.refresh()
+        self.assertTrue(self.hud.visible)
+        self.assertEqual(self.hud.display_text, "05:48")
+
+        self.hud.receive(hidden(), 207)
+        self.assertFalse(self.hud.visible)
+        self.window.withdraw.assert_called()
+        self.background.withdraw.assert_called()
 
     def test_clock_calibration_replaces_syncing_text_without_new_event(self):
         self.clock.reset()

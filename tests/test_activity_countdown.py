@@ -97,24 +97,26 @@ class ActivityCountdownTests(unittest.TestCase):
         self.assertTrue(self.model.accept(payload(2, event_id="new-activity"), 202))
         self.assertTrue(self.model.view(202)["visible"])
 
-    def test_unavailable_and_disconnect_hide_without_inventing_return(self):
+    def test_unavailable_and_disconnect_keep_activity_until_confirmed_return(self):
         self.feed()
         self.assertTrue(self.model.accept(hidden("unavailable"), 201))
-        self.assertEqual(self.model.view(201)["phase"], "unavailable")
+        self.assertTrue(self.model.view(201)["visible"])
         self.assertTrue(self.model.accept(payload(2), 202))
         self.model.disconnect()
-        self.assertFalse(self.model.view(202)["visible"])
-        self.assertTrue(self.model.accept(payload(3), 203))
         self.assertTrue(self.model.view(203)["visible"])
+        self.assertTrue(self.model.accept(hidden(now=1003), 204))
+        self.assertFalse(self.model.view(204)["visible"])
 
-    def test_stale_heartbeat_and_stale_clock_have_distinct_safe_views(self):
+    def test_active_timer_survives_stale_heartbeat_and_disconnect_until_return(self):
         self.feed()
         self.assertTrue(self.model.view(205)["visible"])
-        self.assertFalse(self.model.view(205.01)["visible"])
-        self.assertTrue(self.model.accept(payload(121), 321))
-        self.assertEqual(self.model.view(321)["phase"], "syncing")
-        self.clock.sample(1121, 321, 321)
-        self.assertEqual(self.model.view(321)["seconds"], 234)
+        self.assertTrue(self.model.view(205.01)["visible"])
+        self.assertEqual(self.model.view(206)["seconds"], 349)
+        self.model.disconnect()
+        self.assertTrue(self.model.view(210)["visible"])
+        self.assertEqual(self.model.view(210)["seconds"], 345)
+        self.assertTrue(self.model.accept(hidden(now=1001), 211))
+        self.assertFalse(self.model.view(211)["visible"])
 
     def test_wall_clock_jump_does_not_change_monotonic_countdown(self):
         self.feed()
@@ -132,7 +134,8 @@ class ActivityCountdownTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertFalse(self.model.accept(bad, 204))
                 self.assertEqual(self.model.payload, good)
-        self.assertFalse(self.model.view(205.01)["visible"])
+        self.assertTrue(self.model.view(205.01)["visible"])
+        self.assertEqual(self.model.view(205.01)["seconds"], 350)
 
     def test_route_clear_preserves_shared_clock_but_removes_activity(self):
         self.feed()
@@ -177,9 +180,9 @@ class ActivityCountdownTests(unittest.TestCase):
         self.assertTrue(self.model.accept(hidden("unavailable", now=1003), 203))
         self.feed(4)
         self.assertEqual(self.model.view(204)["actual_remaining"], 355)
-        self.assertFalse(self.model.view(209.01)["visible"])
+        self.assertTrue(self.model.view(209.01)["visible"])
 
-    def test_changed_or_stale_proof_cannot_replace_clock_or_extend_freshness(self):
+    def test_changed_or_stale_proof_cannot_replace_clock_or_reset_deadline(self):
         good = authoritative_clock(payload())
         self.feed(5, clock=good)
         before = copy.deepcopy(self.model.payload)
@@ -189,7 +192,8 @@ class ActivityCountdownTests(unittest.TestCase):
                        payload(4, clock=good), payload(6, route_key="different-route", clock=good)):
             self.assertFalse(self.model.accept(packet, 206))
             self.assertEqual(self.model.payload, before)
-        self.assertFalse(self.model.view(210.01)["visible"])
+        self.assertTrue(self.model.view(210.01)["visible"])
+        self.assertEqual(self.model.view(210.01)["seconds"], 344)
 
     def test_return_and_route_clear_remove_proof_and_do_not_reopen_finished_episode(self):
         self.feed(clock=authoritative_clock(payload()))

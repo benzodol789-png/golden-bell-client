@@ -103,13 +103,16 @@ class EmployeeActivityTests(unittest.TestCase):
         self.ns["on_source_route_changed"]({"route_key": "900001:temporary:2", "server_now": 1000})
         self.drain_ui()
         self.assertIsNotNone(self.model.payload)
+        self.overlay.clear.assert_not_called()
         self.ns["on_activity_timer"](payload(server_now=1001))
         self.drain_ui()
         self.assertEqual(self.overlay.receive.call_count, 1)
         self.ns["on_activity_timer"](payload(route_key="900001:temporary:2"))
         self.ns["checkin_connection_changed"](False)
         self.drain_ui()
-        self.assertIsNone(self.model.payload)
+        self.assertIsNotNone(self.model.payload)
+        self.assertFalse(self.model.connected)
+        self.assertTrue(self.model.view(206)["visible"])
         self.assertEqual(self.overlay.receive.call_count, 1)
 
     def test_confirmed_return_hides_timer_without_changing_checkin_or_sounding(self):

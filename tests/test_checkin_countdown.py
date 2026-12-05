@@ -126,7 +126,7 @@ class SilentTimerUiTests(unittest.TestCase):
         self.state = {"connected": True, "name": "Fixture", "room": "Room", "members_cache": None}
         self.ns = {"root": self.root, "time": SimpleNamespace(monotonic=lambda: self.now),
             "state": self.state, "checkin_clock": self.clock, "checkin_timer": self.timer,
-            "activity_overlay": Mock(),
+            "activity_overlay": Mock(), "activity_timer": Mock(),
             "checkin_sync": {"generation": 1, "busy": False, "next_at": 999},
             "source_scope": checkin_countdown.SourceScope(),
             "checkin_state": {"cleared": None, "seen": {}}, "break_state": {"acked": None, "key": None},

@@ -100,13 +100,12 @@ def local_deadlines(payload, received_at, clock=None, now=None):
 class ActivityCountdown:
     PHASES = {"running", "overdue", "idle", "unavailable"}
 
-    def __init__(self, clock=None, stale_after=5.0):
+    def __init__(self, clock=None):
         self.clock = clock if clock is not None else ServerClock()
-        self.stale_after = float(stale_after)
         self.clear()
 
     def clear(self):
-        """Clear a departed route/connection without resetting the shared clock."""
+        """Clear an explicitly ended activity without resetting the shared clock."""
         self.payload = None
         self.received_at = None
         self.connected = True
@@ -116,6 +115,7 @@ class ActivityCountdown:
     reset = clear
 
     def disconnect(self):
+        """Mark transport loss without stopping a locally running activity timer."""
         self.connected = False
 
     def accept(self, payload, received_at):
@@ -161,6 +161,13 @@ class ActivityCountdown:
                 self.closed_ids.add(self.active_payload["event_id"])
                 if len(self.closed_ids) > 64:
                     self.closed_ids = {self.active_payload["event_id"]}
+        if phase == "unavailable" and self.active_payload:
+            retained = copy.deepcopy(self.active_payload)
+            retained["server_now"] = float(stamp)
+            self.payload = retained
+            self.active_payload = copy.deepcopy(retained)
+            self.received_at, self.connected = float(received_at), True
+            return True
         if active and identifier in self.closed_ids:
             return False
         self.payload = {key: payload.get(key) for key in (
@@ -183,8 +190,6 @@ class ActivityCountdown:
         payload = self.payload
         if payload["phase"] not in {"running", "overdue"}:
             return {**hidden, "phase": payload["phase"]}
-        if not self.connected or not 0 <= now - self.received_at <= self.stale_after:
-            return hidden
         if self.clock.deadline(payload["deadline"], now) is None:
             return {**hidden, "phase": "syncing", "visible": True, "activity": payload["activity"],
                     "event_id": payload["event_id"], "user_id": payload["user_id"],

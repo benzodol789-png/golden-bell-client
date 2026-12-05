@@ -763,9 +763,9 @@ def checkin_connection_changed(connected):
     checkin_sync.update(generation=checkin_sync["generation"] + 1, busy=False, next_at=0.0)
     source_scope.reset()
     checkin_clock.reset()
-    activity_overlay.clear()
     if not connected:
         checkin_timer.disconnect()
+        activity_timer.disconnect()
         close_break_popup()
     render_checkin_timer()
 
@@ -987,7 +987,6 @@ def on_source_route_changed(data):
         close_break_popup()
         break_state.update(acked=None, acked_over=False, key=None, alert=None, received_at=None, deadline=0.0,
                            over=False)
-        activity_overlay.clear()
         checkin_timer.reset()
         render_checkin_timer()
         source_scope.flush()
