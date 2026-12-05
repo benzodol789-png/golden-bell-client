@@ -908,12 +908,10 @@ def _fmt_mmss(sec):
 
 
 def _fmt_span(sec):
-    """เวลาแบบสั้นให้พอดีช่อง ไม่ล้น — 1 ชม. 19 น. / 35 น. / 5 น. 12 วิ / 45 วิ"""
+    """แสดงวินาทีจากต้นทางครบ แม้เวลารวมเกินสิบนาทีหรือหนึ่งชั่วโมง"""
     sec = int(sec or 0)
     if sec >= 3600:
-        return f"{sec // 3600} ชม. {sec % 3600 // 60} น."
-    if sec >= 600:
-        return f"{sec // 60} น."  # สิบนาทีขึ้นไป วินาทีไม่มีความหมายแล้ว
+        return f"{sec // 3600} ชม. {sec % 3600 // 60} น. {sec % 60} วิ"
     if sec >= 60:
         return f"{sec // 60} น. {sec % 60} วิ"
     return f"{sec} วิ"
@@ -1267,8 +1265,8 @@ def show_my_stats(data):
     table.heading("over", text="⚠️ เกินเวลา")
     table.column("act", width=190)
     table.column("count", width=80, anchor="center")
-    table.column("total", width=120, anchor="center")
-    table.column("over", width=140, anchor="center")
+    table.column("total", width=170, anchor="center")
+    table.column("over", width=220, anchor="center")
     table.tag_configure("over", foreground=C["red"])
     table.tag_configure("total", foreground=C["gold_light"])
     table.pack(padx=18, fill="x")
