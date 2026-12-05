@@ -210,8 +210,13 @@ class AttendanceGate:
             self.initial_shown = True
         return result
 
-    def accept(self, alert, mono=None, wall=None):
+    def accept(self, alert, mono=None, wall=None, clock_uncertainty=None):
         mono, wall = _times(mono, wall)
+        # Only a measured local clock sample may widen the default allowance.
+        # SourceClock admits at most3s RTT, so its Date precision + half RTT
+        # uncertainty is bounded at2s. Never trust an alert's remaining/offset.
+        tolerance = (max(1.0, min(2.0, clock_uncertainty))
+                     if _number(clock_uncertainty) and clock_uncertainty >= 0 else 1.0)
         if not isinstance(alert, dict):
             return None
         parts = _alert_parts(alert.get("alert_id"))
@@ -228,7 +233,7 @@ class AttendanceGate:
         if waiting:
             if deadline is not None:
                 return None
-        elif not _number(deadline) or deadline <= 0 or deadline > wall + 601:
+        elif not _number(deadline) or deadline <= 0 or deadline > wall + 600 + tolerance:
             return None
         same = self.alert is not None and alert["alert_id"] == self.alert["alert_id"]
         if same and self.monotonic_deadline is not None:
@@ -238,8 +243,8 @@ class AttendanceGate:
             self.initial_shown = self.reminder_shown = False
             # HTTP Date is quantized to whole seconds. A valid fresh window can
             # therefore look slightly longer than600s even after calibration.
-            # Cap only this first monotonic anchor inside the already accepted
-            # one-second tolerance. Preserve the original server deadline/ID and
+            # Cap only this first monotonic anchor inside the bounded local
+            # clock tolerance. Preserve the original server deadline/ID and
             # never refresh the anchor from duplicate or saved remaining values.
             self.monotonic_deadline = None if waiting else mono + min(600.0, deadline - wall)
         self.alert, self.parts = dict(alert), parts
@@ -278,7 +283,7 @@ class AttendanceGate:
                 "initial_shown": self.initial_shown, "reminder_shown": self.reminder_shown,
                 "away": self.away}
 
-    def load(self, data, mono=None, wall=None):
+    def load(self, data, mono=None, wall=None, clock_uncertainty=None):
         if (not isinstance(data, dict) or data.get("schema") != 1
                 or not isinstance(data.get("completed"), list)
                 or len(data["completed"]) > 32
@@ -287,7 +292,7 @@ class AttendanceGate:
             return False
         candidate = AttendanceGate()
         if data.get("alert") is not None:
-            candidate.accept(data["alert"], mono, wall)
+            candidate.accept(data["alert"], mono, wall, clock_uncertainty=clock_uncertainty)
             if candidate.alert is None:
                 return False
         candidate.completed = set(data["completed"])

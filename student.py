@@ -1106,7 +1106,8 @@ def pilot_identity():
     if name and stored.get("name") == name:
         mono = time.monotonic()
         pilot_activity.load(stored.get("activity", {}), mono=mono, wall=pilot_clock.now(mono))
-        pilot_attendance.load(stored.get("attendance", {}), mono=mono, wall=pilot_clock.now(mono))
+        pilot_attendance.load(stored.get("attendance", {}), mono=mono, wall=pilot_clock.now(mono),
+                              clock_uncertainty=pilot_clock.uncertainty)
 
 
 def pilot_confirm_checkin():
@@ -1151,7 +1152,8 @@ def pilot_checkin_alert(data, received):
     if pilot_activity.view(received)["active"]:
         # A delayed at-seat alert cannot override a newer confirmed activity.
         data = {**data, "away": True}
-    alert = pilot_attendance.accept(data, mono=received, wall=pilot_clock.now(received))
+    alert = pilot_attendance.accept(data, mono=received, wall=pilot_clock.now(received),
+                                    clock_uncertainty=pilot_clock.uncertainty)
     pilot_confirm_checkin()
     if data.get("waiting_for_return"):
         close_checkin_popup(clear_alert=True)

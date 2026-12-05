@@ -153,6 +153,93 @@ class ActivityClockTests(unittest.TestCase):
 
 
 class AttendanceGateTests(unittest.TestCase):
+    def test_measured_date_uncertainty_handles_asymmetric_latency_for_all_rounds(self):
+        for rnd in (1, 2, 3):
+            for generation in (0, 1):
+                with self.subTest(round=rnd, generation=generation):
+                    # Date is generated at WALL+.9 and its response takes2.8s.
+                    # A valid calibrated estimate is therefore1.8s behind.
+                    clock = SourceClock(wall=lambda: WALL + .9, monotonic=lambda: 100)
+                    header = format_datetime(datetime.fromtimestamp(WALL, timezone.utc), usegmt=True)
+                    self.assertTrue(clock.accept_date(header, 100, 102.8))
+                    self.assertAlmostEqual(clock.uncertainty, 1.9)
+                    received = 102.8
+                    packet = alert(generation, WALL + 603.7, round=rnd,
+                                   alert_id=f"EMPLOYEE|2026-12-05|night|{rnd}|{generation}")
+                    original = dict(packet)
+                    self.assertGreater(packet["deadline"] - clock.now(received), 601)
+                    gate = AttendanceGate()
+                    popup = gate.accept(packet, received, clock.now(received),
+                                        clock_uncertainty=clock.uncertainty)
+                    if generation == 0:
+                        self.assertEqual(popup["remaining"], 600)
+                    else:
+                        self.assertIsNone(popup)
+                    self.assertEqual(gate.alert, original)
+                    self.assertEqual(packet, original)
+                    anchored = received + 600
+                    self.assertEqual(gate.monotonic_deadline, anchored)
+                    # Duplicate and conflicting packets cannot reset or extend it,
+                    # even if a subsequent local sample has greater uncertainty.
+                    self.assertIsNone(gate.accept(packet, received + 100, clock.now(received + 100),
+                                                  clock_uncertainty=2))
+                    self.assertIsNone(gate.accept({**packet, "deadline": packet["deadline"] + 1},
+                                                  received + 101, clock.now(received + 101),
+                                                  clock_uncertainty=2))
+                    self.assertEqual(gate.monotonic_deadline, anchored)
+                    self.assertIsNone(gate.tick(received + 419.999))
+                    popup = gate.tick(received + 420)
+                    self.assertTrue(popup["reminder"])
+                    self.assertEqual(popup["remaining"], 180)
+                    self.assertIsNone(gate.tick(anchored))
+
+    def test_clock_uncertainty_is_local_bounded_and_invalid_values_do_not_relax_guard(self):
+        for invalid in (None, True, False, "2", -1, float("nan"), float("inf")):
+            with self.subTest(uncertainty=invalid):
+                gate = AttendanceGate()
+                self.assertIsNone(gate.accept(alert(deadline=WALL + 601.01), 100, WALL,
+                                              clock_uncertainty=invalid))
+                self.assertIsNone(gate.alert)
+                self.assertEqual(gate.accept(alert(deadline=WALL + 601), 100, WALL,
+                                             clock_uncertainty=invalid)["remaining"], 600)
+        for measured in (1.5, 2, 10000):
+            with self.subTest(measured=measured):
+                gate = AttendanceGate()
+                bound = min(2, measured)
+                self.assertEqual(gate.accept(alert(deadline=WALL + 600 + bound), 100, WALL,
+                                             clock_uncertainty=measured)["remaining"], 600)
+                rejected = AttendanceGate()
+                self.assertIsNone(rejected.accept(alert(deadline=WALL + 600 + bound + .01),
+                                                  100, WALL, clock_uncertainty=measured))
+                self.assertIsNone(rejected.alert)
+        # Server payload fields cannot opt themselves into a wider tolerance.
+        injected = AttendanceGate()
+        self.assertIsNone(injected.accept(alert(deadline=WALL + 601.5, clock_uncertainty=2,
+                                               remaining=600), 100, WALL))
+        self.assertIsNone(injected.alert)
+
+    def test_measured_uncertainty_reload_does_not_replay_completed_or_expired_window(self):
+        gate = AttendanceGate()
+        packet = alert(1, WALL + 601.8)
+        self.assertIsNone(gate.accept(packet, 100, WALL, clock_uncertainty=1.9))
+        stored = json.loads(json.dumps(gate.dump()))
+        restored = AttendanceGate()
+        self.assertTrue(restored.load(stored, 10, WALL, clock_uncertainty=1.9))
+        self.assertEqual(restored.alert["deadline"], packet["deadline"])
+        self.assertEqual(restored.monotonic_deadline, 610)
+        self.assertIsNone(restored.tick(429.999))
+        self.assertEqual(restored.tick(430)["remaining"], 180)
+        expired = AttendanceGate()
+        self.assertTrue(expired.load(stored, 10, WALL + 700, clock_uncertainty=2))
+        self.assertIsNone(expired.tick(10))
+        self.assertLess(expired.monotonic_deadline, 10)
+        gate.complete(1)
+        completed = AttendanceGate()
+        self.assertTrue(completed.load(gate.dump(), 10, WALL, clock_uncertainty=1.9))
+        self.assertIsNone(completed.monotonic_deadline)
+        self.assertIsNone(completed.accept(alert(2, WALL + 601.8), 10, WALL,
+                                           clock_uncertainty=1.9))
+
     def test_http_date_quantization_does_not_suppress_initial_or_delay_return_reminder(self):
         for rnd in (1, 2, 3):
             for generation in (0, 1):

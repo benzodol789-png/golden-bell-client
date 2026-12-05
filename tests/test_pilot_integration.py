@@ -197,6 +197,46 @@ class PilotIntegrationTests(unittest.TestCase):
         self.call("pilot_tick")
         self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
 
+    def test_measured_clock_uncertainty_reaches_live_and_restore_handlers_for_all_rounds(self):
+        for rnd in (1, 2, 3):
+            for generation in (0, 1):
+                with self.subTest(round=rnd, generation=generation):
+                    self.setUp()
+                    header = format_datetime(datetime.fromtimestamp(WALL, timezone.utc), usegmt=True)
+                    self.assertTrue(self.ns["pilot_clock"].accept_date(header, 100, 102.8))
+                    self.time.value = 102.8
+                    rounds = ["gray"] * 3
+                    rounds[rnd - 1] = "red"
+                    self.member(person("กลับที่นั่ง", -10, rounds))
+                    packet = alert(generation, WALL + 603.7, round=rnd,
+                                   alert_id=f"EMPLOYEE|2026-12-05|night|{rnd}|{generation}")
+                    self.checkin(packet)
+                    initial_count = int(generation == 0)
+                    self.assertEqual(self.ns["show_checkin_popup"].call_count, initial_count)
+                    self.assertEqual(self.ns["pilot_attendance"].alert, packet)
+                    # Identity restoration must receive the measured uncertainty,
+                    # too; an immediate silent restart must retain this window.
+                    self.ns["pilot_state"]["name"] = None
+                    self.ns["pilot_attendance"] = AttendanceGate()
+                    self.call("pilot_identity")
+                    self.assertEqual(self.ns["pilot_attendance"].alert, packet)
+                    self.assertEqual(self.ns["pilot_attendance"].monotonic_deadline, 702.8)
+                    self.member(person("กลับที่นั่ง", -10, rounds), 202.8)
+                    self.checkin(packet)
+                    self.assertEqual(self.ns["show_checkin_popup"].call_count, initial_count)
+                    self.member(person("กลับที่นั่ง", -10, rounds), 522.799)
+                    self.call("pilot_tick")
+                    self.assertEqual(self.ns["show_checkin_popup"].call_count, initial_count)
+                    self.time.value = 522.8
+                    self.call("pilot_tick")
+                    self.assertEqual(self.ns["show_checkin_popup"].call_count, initial_count + 1)
+                    self.assertEqual(self.ns["show_checkin_popup"].call_args.args[0]["remaining"], 180)
+                    rounds[rnd - 1] = "green"
+                    self.member(person("กลับที่นั่ง", -10, rounds), 523)
+                    self.assertIsNone(self.ns["pilot_attendance"].monotonic_deadline)
+                    self.checkin(packet)
+                    self.assertEqual(self.ns["show_checkin_popup"].call_count, initial_count + 1)
+
     def test_waiting_and_return_are_silent_until_seven_minutes(self):
         self.member(person())
         self.checkin(alert(deadline=None, waiting_for_return=True, away=True))
