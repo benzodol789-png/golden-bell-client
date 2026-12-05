@@ -195,7 +195,9 @@ class UpdateFlowTests(unittest.TestCase):
         self.root.after.side_effect = lambda delay, callback, *args: callback(*args)
         self.status = Mock()
         self.asset = {"url": "https://example.invalid/employee.exe", "size": 3, "sha256": ""}
-        self.info = {"version": (3, 6, 19), "tag": "v3.6.19", "notes": "New release",
+        major, minor, patch_version = updater.parse_version(updater.APP_VERSION)
+        next_version = (major, minor, patch_version + 1)
+        self.info = {"version": next_version, "tag": "v" + ".".join(map(str, next_version)), "notes": "New release",
                      "assets": {"golden-bell-employee.exe": self.asset}}
         self.apply = Mock()
         self.download = Mock()
