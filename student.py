@@ -25,7 +25,8 @@ from pilot_lobby_feed import read_person
 APP_NAME = "กระดิ่งทอง — ทดลองเฉพาะเครื่องนี้"
 
 # 🖥️ เปิดแบบซ่อนไว้ที่ถาดไอคอน — Windows เปิดให้เองตอนเปิดเครื่อง (และตอนรีสตาร์ทหลังอัพเดทขณะซ่อนอยู่)
-START_HIDDEN = "--tray" in sys.argv[1:] or startup_policy.automatic_launch(sys.argv[1:])
+SILENT_UPDATE = "--silent-update" in sys.argv[1:]
+START_HIDDEN = SILENT_UPDATE or "--tray" in sys.argv[1:] or startup_policy.automatic_launch(sys.argv[1:])
 
 
 def resource_path(filename):
@@ -2092,9 +2093,10 @@ _instance.listen(lambda: root.after(0, show_window))  # มีคนกดเป
 # ตอนซ่อนอยู่ ตัวใหม่ก็เปิดแบบซ่อนต่อ ไม่เด้งหน้าต่างขึ้นมาเอง
 updater.before_restart += [tray_icon.hide_now, _instance.release]
 updater.restart_failed += [_instance.acquire, tray_icon.show_again]
-updater.restart_args = lambda: ["--tray"] if root.state() == "withdrawn" else []
+updater.restart_args = lambda: (["--silent-update"] if SILENT_UPDATE else
+                                (["--tray"] if root.state() == "withdrawn" else []))
 
-if START_HIDDEN:
+if START_HIDDEN and not SILENT_UPDATE:
     if not (tray_icon.running and autojoin["room"] and name_entry.get().strip()):
         show_window()  # ซ่อนไม่ได้ หรือยังต้องเลือกห้องเอง — โชว์หน้าต่างเลย
     else:

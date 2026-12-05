@@ -22,7 +22,8 @@ import tray     # ถาดไอคอนแอดมิน; ไม่ตั้
 
 updater.cleanup_old()  # ลบไฟล์ .old ที่ค้างจากการอัพเดทรอบก่อน
 
-START_HIDDEN = "--tray" in sys.argv[1:]
+SILENT_UPDATE = "--silent-update" in sys.argv[1:]
+START_HIDDEN = SILENT_UPDATE or "--tray" in sys.argv[1:]
 
 APP_NAME = "กระดิ่งทอง มรณะ"
 
@@ -1647,7 +1648,7 @@ def show_window():
         pass
 
 
-def hide_window():
+def hide_window(notify=True):
     """Close hides the admin UI while its room and network connection stay alive."""
     if shutdown_event.is_set():
         return
@@ -1656,7 +1657,7 @@ def hide_window():
         root.iconify()  # Keep a taskbar entry when the tray cannot be created.
         return
     root.withdraw()
-    if not state.get("tray_hint"):
+    if notify and not state.get("tray_hint"):
         state["tray_hint"] = True
         tray_icon.notify("แอดมินยังทำงานอยู่ — คลิกไอคอนกระดิ่งเพื่อเปิด หรือคลิกขวาเพื่อออก",
                          f"{APP_NAME} — แอดมิน")
@@ -1698,9 +1699,10 @@ def setup_tray():
     ])
     updater.before_restart.append(tray_icon.hide_now)
     updater.restart_failed.append(tray_icon.show_again)
-    updater.restart_args = lambda: ["--tray"] if state.get("hidden") else []
+    updater.restart_args = lambda: (["--silent-update"] if SILENT_UPDATE else
+                                    (["--tray"] if state.get("hidden") else []))
     if START_HIDDEN:
-        hide_window()
+        hide_window(notify=not SILENT_UPDATE)
 
 
 setup_tray()

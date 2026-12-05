@@ -71,7 +71,7 @@ class PilotUpdateIsolationTests(unittest.TestCase):
             hooks[0].assert_not_called()
 
     def test_local_version_and_updater_have_no_network_or_registry_dependency(self):
-        self.assertEqual(self.updater.APP_VERSION, "3.6.17-local2")
+        self.assertEqual(self.updater.APP_VERSION, "3.6.17-local3")
         self.assertEqual(self.updater.parse_version("v3.6.17-local1"), (3, 6, 17))
         self.assertEqual(self.updater.API_LATEST, "")
         self.assertEqual(self.updater.GITHUB_REPO, "")

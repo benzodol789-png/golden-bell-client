@@ -35,7 +35,7 @@ class AdminTrayTests(unittest.TestCase):
         self.ns = {"root": self.root, "tray_icon": self.tray, "sio": self.sio,
                    "shutdown_event": self.stop, "state": self.state, "threading": self.threads,
                    "updater": self.updater, "_apply_and_restart": self.original_update,
-                   "APP_NAME": "Fixture Admin", "START_HIDDEN": False,
+                   "APP_NAME": "Fixture Admin", "START_HIDDEN": False, "SILENT_UPDATE": False,
                    "CLIENT_CONFIG": SimpleNamespace(ready=True, server_url="fixture-url"),
                    "candidate_urls": Mock(return_value=["http://127.0.0.1:1"]), "ACCESS_CODE": "test-only",
                    "set_status": Mock(), "show_lobby": Mock(), "addr_label": Mock(),

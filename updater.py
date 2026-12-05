@@ -6,7 +6,7 @@ received by this pilot. Promotion happens separately after the user's trial.
 """
 import sys
 
-APP_VERSION = "3.6.17-local2"
+APP_VERSION = "3.6.17-local3"
 GITHUB_REPO = ""
 API_LATEST = ""
 LOCAL_TRIAL = True
