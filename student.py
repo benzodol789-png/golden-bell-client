@@ -17,8 +17,12 @@ import theme    # 🎨 ระบบธีม มืด/สว่าง
 import tray     # 🖥️ ไอคอนถาด + เปิดเองตอนเปิดเครื่อง + กันเปิดซ้อน
 import updater  # 🔄 ระบบอัพเดทโปรแกรมจาก GitHub Releases
 import startup_policy  # วันหยุดข้ามเฉพาะการเปิดอัตโนมัติ ยังเปิดเองได้เสมอ
+from activity_overlay import ActivityOverlay
+from pilot_timing import ActivityClock, AttendanceGate
+from pilot_clock import SourceClock
+from pilot_lobby_feed import read_person
 
-APP_NAME = "กระดิ่งทอง มรณะ"
+APP_NAME = "กระดิ่งทอง — ทดลองเฉพาะเครื่องนี้"
 
 # 🖥️ เปิดแบบซ่อนไว้ที่ถาดไอคอน — Windows เปิดให้เองตอนเปิดเครื่อง (และตอนรีสตาร์ทหลังอัพเดทขณะซ่อนอยู่)
 START_HIDDEN = "--tray" in sys.argv[1:] or startup_policy.automatic_launch(sys.argv[1:])
@@ -141,7 +145,7 @@ def discover_servers(wait=1.0):
 # ========== จำชื่อพนักงานไว้ในเครื่อง — เปิดครั้งต่อไปไม่ต้องพิมพ์ใหม่ ==========
 def name_store_path(create=True):
     base = os.environ.get("APPDATA") or app_dir()
-    folder = os.path.join(base, "GoldenBellCheckin")
+    folder = os.path.join(base, "GoldenBellLocalTrial")
     try:
         if create:
             os.makedirs(folder, exist_ok=True)
@@ -184,7 +188,7 @@ if startup_policy.should_skip_startup(sys.argv[1:], load_saved_name(), _startup_
 updater.cleanup_old()  # ให้การเริ่มข้ามวันหยุดจบก่อนแตะไฟล์เก่าของ updater
 
 # 🔒 เปิดได้ทีละตัว — หลังผ่านกติกาวันหยุดแล้วจึงจองตัวล็อกของโปรแกรม
-_instance = tray.SingleInstance("GoldenBell.Employee" + ("" if getattr(sys, "frozen", False) else ".dev"))
+_instance = tray.SingleInstance("GoldenBell.LocalTrial.Employee" + ("" if getattr(sys, "frozen", False) else ".dev"))
 if not os.environ.get("ODOL_MULTI") and not _instance.acquire():
     if not START_HIDDEN:
         _instance.signal_existing()
@@ -843,7 +847,9 @@ def show_checkin_popup(alert):
         note = f"ตอนนี้คุณ{alert.get('activity') or 'ไม่อยู่ที่นั่ง'} — กลับมาแล้วรีบไปเช็คชื่อนะ"
     title = "เตือนอีกครั้ง" if alert.get("reminder") else "ถึงเวลาเช็คชื่อ"
     remaining = alert.get("remaining")
-    deadline = time.monotonic() + max(0, float(remaining)) if isinstance(remaining, (int, float)) else None
+    deadline = alert.get("monotonic_deadline")
+    if deadline is None:
+        deadline = time.monotonic() + max(0, float(remaining)) if isinstance(remaining, (int, float)) else None
 
     def tick():
         if checkin_state["win"] is not win or not win.winfo_exists():
@@ -869,7 +875,8 @@ def show_checkin_popup(alert):
 
 @sio.on("checkin_alert")
 def on_checkin_alert(data):
-    root.after(0, show_checkin_popup, data if isinstance(data, dict) else {})
+    received = time.monotonic()
+    root.after(0, pilot_checkin_alert, data if isinstance(data, dict) else {}, received)
 
 
 @sio.on("do_update")
@@ -883,11 +890,8 @@ def on_checkin_alert_clear(data=None):
     """เช็คชื่อเรียบร้อยแล้ว — ไม่ต้องทำอะไรกับหน้าจอ
     เพราะกว่าจะไปกดเช็คชื่อได้ เขาต้องปิดป้ายไปก่อนอยู่แล้ว
     แค่จำรอบไว้เฉยๆ กันข้อมูลที่แกว่งกลับมาทำให้เด้งซ้ำ"""
-    rnd = (data or {}).get("round") if isinstance(data, dict) else None
-    if rnd is None:
-        rnd = (checkin_state.get("alert") or {}).get("round")
-    if rnd:
-        checkin_state["cleared"] = {"round": rnd, "at": time.time()}
+    # Legacy clear also means unmatched/unavailable. Only personal green is proof.
+    root.after(0, pilot_confirm_checkin)
 
 
 # ========== ⏰ ป้ายเตือน "ใกล้หมดเวลาออกไปข้างนอก" ==========
@@ -951,13 +955,17 @@ def _break_tick():
     if win is None or not win.winfo_exists():
         break_state["tick"] = None
         return
-    left = break_state["deadline"] - time.time()
+    left = break_state["deadline"] - time.monotonic()
+    real_left = break_state.get("real_deadline", break_state["deadline"]) - time.monotonic()
     act = break_state["activity"]
     if left >= 0:
         text = f"⏳ {act} — เหลืออีก {_fmt_mmss(left)} นาที รีบกดกลับที่นั่งด่วน"
-        color = C["amber"]
+        color = C["red"] if left <= 90 else C["amber"]
+    elif real_left >= 0:
+        text = f"🔴 {act} — ครบเวลาบนนาฬิกาแล้ว กรุณากดกลับที่นั่ง"
+        color = C["red"]
     else:
-        text = f"🔴 {act} — เกินเวลามาแล้ว {_fmt_mmss(left)} นาที กดกลับที่นั่งด่วน"
+        text = f"🔴 {act} — เกินเวลามาแล้ว {_fmt_mmss(real_left)} นาที กดกลับที่นั่งด่วน"
         color = C["red"]
     try:
         win.info_label.config(text=text, fg=color)
@@ -976,10 +984,15 @@ def show_break_popup(alert):
         remaining = int(alert.get("remaining") or 0)
     except (TypeError, ValueError):
         remaining = 0
-    break_state.update({"deadline": time.time() + remaining, "activity": activity, "key": key})
+    break_state.update({"deadline": alert.get("monotonic_deadline", time.monotonic() + remaining),
+                        "real_deadline": alert.get("monotonic_deadline", time.monotonic() + remaining)
+                        + (5 if "actual_remaining" in alert else 0),
+                        "activity": activity, "key": key})
 
     win = break_state["win"]
     if win is not None and win.winfo_exists():
+        if break_state.get("tick") is not None:
+            root.after_cancel(break_state["tick"])
         _break_tick()          # ป้ายอยู่บนจอแล้ว — อัพเดทข้อความพอ ไม่ต้องสร้างใหม่
         if over:
             play_break_alert(activity)  # เพิ่งเปลี่ยนเป็น "เกินเวลา" — ส่งเสียงย้ำอีกครั้งหนึ่ง
@@ -1050,19 +1063,148 @@ def show_break_popup(alert):
 
 @sio.on("break_warning")
 def on_break_warning(data):
-    root.after(0, show_break_popup, data if isinstance(data, dict) else {})
+    # Local timer owns the90-second warning. Legacy60-second broadcasts must not replay it.
+    pass
 
 
 @sio.on("break_warning_clear")
 def on_break_warning_clear(data=None):
     # กลับที่นั่งแล้ว (หรือเปลี่ยนกิจกรรม) — เก็บป้ายให้เอง และพร้อมเตือนรอบใหม่ได้อีก
-    def _apply():
-        break_state["acked"] = None
-        close_break_popup()
-    root.after(0, _apply)
+    # A missing match can produce this event. Confirm a newer return in members_status.
+    pass
 
 
 # ========== 📊 สถิติของฉันในกะนี้ (08:00-20:00 / 20:00-08:00) ==========
+pilot_clock = SourceClock()
+pilot_activity = ActivityClock()
+pilot_attendance = AttendanceGate()
+pilot_overlay = ActivityOverlay(root, pilot_activity)
+pilot_state = {"name": None, "saved": None, "last_status": 0.0, "info": {}, "timer": None,
+               "lobby_poll": 0.0, "lobby_busy": False}
+
+
+def pilot_save():
+    name = pilot_state["name"]
+    if not name:
+        return
+    value = {"name": name, "activity": pilot_activity.dump(),
+             "attendance": pilot_attendance.dump()}
+    if value != pilot_state["saved"]:
+        prefs.set("pilot_timers", value)
+        pilot_state["saved"] = value
+
+
+def pilot_identity():
+    name = (state.get("name") or name_entry.get() or "").strip()
+    if name == pilot_state["name"]:
+        return
+    pilot_activity.clear()
+    pilot_attendance.reset()
+    close_break_popup()
+    close_checkin_popup(clear_alert=True)
+    pilot_state.update(name=name, last_status=0.0, info={}, saved=None)
+    stored = prefs.get("pilot_timers", {})
+    if name and stored.get("name") == name:
+        mono = time.monotonic()
+        pilot_activity.load(stored.get("activity", {}), mono=mono, wall=pilot_clock.now(mono))
+        pilot_attendance.load(stored.get("attendance", {}), mono=mono, wall=pilot_clock.now(mono))
+
+
+def pilot_confirm_checkin():
+    info = pilot_state["info"]
+    if info.get("match") != "ok" or time.monotonic() - pilot_state["last_status"] > 60:
+        return
+    for number, color in enumerate(info.get("rounds") or [], 1):
+        if color == "green":
+            pilot_attendance.complete(number)
+            if (checkin_state.get("alert") or {}).get("round") == number:
+                close_checkin_popup(clear_alert=True)
+    pilot_save()
+
+
+def pilot_member_status(info, received):
+    pilot_identity()
+    before = pilot_activity.view(received).get("event_id")
+    pilot_activity.set_connected(state.get("connected", False))
+    accepted = pilot_activity.accept(info, received_mono=received, wall_now=pilot_clock.now(received))
+    after = pilot_activity.view(received)
+    if accepted:
+        pilot_attendance.set_away(after["active"])
+        if after["active"]:
+            close_checkin_popup()
+    if before != after.get("event_id"):
+        close_break_popup()
+        break_state["acked"] = None
+    if (isinstance(info, dict) and info.get("match") == "ok"
+            and info.get("username") == pilot_activity.username
+            and info.get("source_mode", "live") == "live"
+            and not info.get("snapshot_mode")
+            and info.get("status_source", "legacy_readonly") == "legacy_readonly"):
+        pilot_state.update(info=info, last_status=received)
+        pilot_confirm_checkin()
+    pilot_save()
+
+
+def pilot_checkin_alert(data, received):
+    pilot_identity()
+    if pilot_activity.view(received)["active"]:
+        # A delayed at-seat alert cannot override a newer confirmed activity.
+        data = {**data, "away": True}
+    alert = pilot_attendance.accept(data, mono=received, wall=pilot_clock.now(received))
+    pilot_confirm_checkin()
+    if data.get("waiting_for_return"):
+        close_checkin_popup(clear_alert=True)
+    elif alert and pilot_attendance.monotonic_deadline is not None:
+        show_checkin_popup(alert)
+    pilot_save()
+
+
+def pilot_tick():
+    pilot_activity.set_connected(state.get("connected", False))
+    warning = pilot_activity.warning_due(time.monotonic())
+    if warning:
+        show_break_popup(warning)
+    # Keep counting across outages, but do not claim an unchecked round from stale data.
+    if state.get("connected") and time.monotonic() - pilot_state["last_status"] <= 60:
+        alert = pilot_attendance.tick(mono=time.monotonic())
+        if alert:
+            show_checkin_popup(alert)
+    pilot_save()
+    pilot_lobby_poll()
+    pilot_state["timer"] = root.after(200, pilot_tick)
+
+
+def pilot_lobby_poll():
+    # Room broadcasts stop in the lobby. Follow only the exact identity already
+    # confirmed by the original server; never guess a name or another source.
+    now = time.monotonic()
+    if (state.get("room") or not pilot_activity.username or pilot_state["lobby_busy"]
+            or now - pilot_state["lobby_poll"] < 5):
+        return
+    name, username = pilot_state["name"], pilot_activity.username
+    pilot_state.update(lobby_busy=True, lobby_poll=now)
+    def work():
+        info = read_person(username)
+        received = time.monotonic()
+        def apply_result():
+            pilot_state["lobby_busy"] = False
+            if not state.get("room") and name == pilot_state["name"] and username == pilot_activity.username:
+                pilot_member_status(info, received)
+        try:
+            root.after(0, apply_result)
+        except (RuntimeError, tk.TclError):
+            pass
+    threading.Thread(target=work, daemon=True).start()
+
+
+def pilot_connect_worker():
+    # Calibrate before restoring any absolute deadline or accepting live data.
+    # A failed bounded request keeps the stable local monotonic clock fallback.
+    pilot_clock.calibrate()
+    root.after(0, pilot_identity)
+    connect_worker()
+
+
 stats_state = {"win": None}
 
 
@@ -1337,6 +1479,20 @@ def join_selected():
     join_room(room_tree.item(sel[0], "values")[0], name)
 
 
+def enter_room_on_double_click(event):
+    if room_tree.identify_region(event.x, event.y) not in ("cell", "tree"):
+        return
+    row = room_tree.identify_row(event.y)
+    if not row:
+        return
+    room_tree.selection_set(row)
+    room_tree.focus(row)
+    join_selected()
+
+
+room_tree.bind("<Double-1>", enter_room_on_double_click)
+
+
 def join_room(room, name):
     state["name"] = name
     sio.emit("join_room_member", {"room": room, "name": name, "version": updater.APP_VERSION})
@@ -1572,10 +1728,12 @@ def render_members(data):
 @sio.on("members_status")
 def on_members_status(data):
     """เซิร์ฟเวอร์ส่งสถานะจากระบบ check-status มาให้ทั้งห้อง — จุดเช็คชื่อ + สองคอลัมน์ขวา"""
+    received = time.monotonic()
     def _apply():
         if not isinstance(data, dict) or data.get("room") != state["room"]:
             return
         status_info["people"] = data.get("people") or {}
+        pilot_member_status(status_info["people"].get(state.get("name")), received)
         status_info["round"] = data.get("current_round") or 1
         member_tree.heading("#0", text=f"🔔 เช็คชื่อ (รอบ {status_info['round']})")
         cached = state.get("members_cache")
@@ -1842,9 +2000,10 @@ def reconnect_watchdog():
 
 
 init_sound()
+pilot_tick()
 apply_volume(_volume)  # ใช้ระดับเสียงที่ผู้ใช้ตั้งไว้ครั้งก่อน
 show_lobby()
-threading.Thread(target=connect_worker, daemon=True).start()
+threading.Thread(target=pilot_connect_worker, daemon=True).start()
 root.after(60, refit)  # จัดขนาดหน้าต่างให้พอดีเนื้อหาหลัง widget วางตัวเสร็จ
 # 🔄 อัพเดทอัตโนมัติ — เช็คเงียบๆ ตอนเปิด ถ้ามีเวอร์ชันใหม่ก็โหลดและเปิดใหม่ให้เอง
 updater.auto_update(root, "golden-bell-employee.exe", set_status)
@@ -1856,7 +2015,7 @@ updater.watch_for_updates(root, "golden-bell-employee.exe", set_status,
 
 
 # ========== 🖥️ ถาดไอคอน — กด ✕ แล้วโปรแกรมยังทำงานต่อ (รับการเรียกเช็คชื่อ/ป้ายเตือนได้ครบเหมือนเดิม) ==========
-AUTOSTART_NAME = "GoldenBellEmployee"  # ชื่อรายการเปิดเองตอนเปิดเครื่อง (HKCU\...\Run)
+AUTOSTART_NAME = "GoldenBellLocalTrialEmployee"  # Trial never registers Windows startup.
 tray_icon = tray.Tray(resource_path("logo.ico"), f"🔔 {APP_NAME}")
 
 
@@ -1912,29 +2071,24 @@ def quit_app():
                                "และป้ายเตือนต่างๆ จนกว่าจะเปิดโปรแกรมใหม่", parent=root):
         return
     tray_icon.stop()
+    pilot_save()
+    pilot_overlay.close()
     root.destroy()
 
 
 def toggle_autostart():
-    on = not prefs.get("autostart", True)
-    prefs.set("autostart", on)
-    tray.set_autostart(AUTOSTART_NAME, on)
-    tray_icon.update_menu()
-    tray_icon.notify("เปิดเครื่องครั้งหน้า โปรแกรมจะเปิดขึ้นมาเอง" if on
-                     else "ปิดแล้ว — เปิดเครื่องครั้งหน้าต้องเปิดโปรแกรมเอง", APP_NAME)
+    messagebox.showinfo("รุ่นทดลอง", "รุ่นทดลองเปิดด้วยตนเอง และไม่เปลี่ยนการเปิดอัตโนมัติของโปรแกรมหลัก")
 
 
 root.protocol("WM_DELETE_WINDOW", hide_window)
 tray_icon.start([
     ("เปิดหน้าต่าง", lambda: root.after(0, show_window), {"default": True}),
-    ("เปิดโปรแกรมเองตอนเปิดเครื่อง", lambda: root.after(0, toggle_autostart),
-     {"checked": lambda: prefs.get("autostart", True)}),
     None,
     ("ออกจากโปรแกรม", lambda: root.after(0, quit_app)),
 ])
 update_tray()
 _instance.listen(lambda: root.after(0, show_window))  # มีคนกดเปิดโปรแกรมซ้ำ → โชว์หน้าต่างตัวนี้แทน
-tray.set_autostart(AUTOSTART_NAME, prefs.get("autostart", True))  # ย้ายโฟลเดอร์ไป ก็ชี้ตามไปให้
+# Local trial does not change Windows startup or the installed employee app.
 
 # อัพเดทแล้วเปิดตัวใหม่: ปล่อยตัวล็อก + เก็บไอคอนก่อน (ตัวใหม่เปิดได้ทันที ไม่มีไอคอนผีค้างที่ถาด)
 # ตอนซ่อนอยู่ ตัวใหม่ก็เปิดแบบซ่อนต่อ ไม่เด้งหน้าต่างขึ้นมาเอง

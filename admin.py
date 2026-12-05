@@ -18,8 +18,11 @@ import socketio
 import prefs    # 💾 เก็บค่าที่ผู้ใช้เลือกไว้ (การเรียงห้อง ฯลฯ)
 import theme    # 🎨 ระบบธีม มืด/สว่าง
 import updater  # 🔄 ระบบอัพเดทโปรแกรมจาก GitHub Releases
+import tray     # ถาดไอคอนแอดมิน; ไม่ตั้งเปิดอัตโนมัติหรือสร้าง mutex
 
 updater.cleanup_old()  # ลบไฟล์ .old ที่ค้างจากการอัพเดทรอบก่อน
+
+START_HIDDEN = "--tray" in sys.argv[1:]
 
 APP_NAME = "กระดิ่งทอง มรณะ"
 
@@ -271,7 +274,9 @@ STATUS_TH = {
 
 # ========== หน้าต่างหลัก ==========
 root = tk.Tk()
-root.title(f"🔔 {APP_NAME} — แอดมิน")
+if START_HIDDEN:
+    root.withdraw()
+root.title(f"🔔 {APP_NAME} — แอดมิน (รุ่นทดลองเฉพาะเครื่องนี้)")
 root.resizable(True, True)  # ขนาดจริงคำนวณจากเนื้อหาใน refit()
 root.configure(bg=C["bg"])
 
@@ -282,6 +287,7 @@ except:
     _icon = None
 
 sio = socketio.Client(reconnection=True, reconnection_attempts=0, reconnection_delay=1)
+shutdown_event = threading.Event()
 state = {"connected": False, "room": None, "rooms": [], "members": [],
          "manual_ip": "", "last_url": "", "worker_running": False, "watchdog": False,
          "admin_name": ""}  # ✅ เพิ่มชื่อแอดมิน
@@ -624,7 +630,7 @@ def show_lobby():
     state["members_cache"] = None
     room_view.pack_forget()
     lobby.pack(fill="both", expand=True)
-    root.title(f"🔔 {APP_NAME} — แอดมิน")
+    root.title(f"🔔 {APP_NAME} — แอดมิน (รุ่นทดลองเฉพาะเครื่องนี้)")
     refit()
 
 
@@ -632,7 +638,7 @@ def show_room(room):
     lobby.pack_forget()
     room_view.pack(fill="both", expand=True)
     room_name_label.config(text=f"📌 ห้อง: {room}")
-    root.title(f"🔔 {APP_NAME} — ห้อง {room}")
+    root.title(f"🔔 {APP_NAME} — ห้อง {room} (รุ่นทดลองเฉพาะเครื่องนี้)")
     refit()
 
 
@@ -662,6 +668,18 @@ def enter_selected_room():
         messagebox.showwarning("⚠️ แจ้งเตือน", "กรุณาเลือกห้องจากตารางก่อน")
         return
     sio.emit("join_room_admin", room_tree.item(sel[0], "values")[0])
+
+
+def enter_room_on_double_click(event):
+    if room_tree.identify_region(event.x, event.y) not in ("cell", "tree"):
+        return
+    row = room_tree.identify_row(event.y)
+    if not row:
+        return
+    room_tree.selection_set(row)
+    room_tree.focus(row)
+    enter_selected_room()
+    return "break"
 
 
 def delete_selected_room():
@@ -1250,6 +1268,7 @@ def export_history_zip(records):
                 pass
 
 
+room_tree.bind("<Double-1>", enter_room_on_double_click)
 member_tree.bind("<Double-1>", lambda e: check_selected())
 new_room_entry.bind("<Return>", lambda e: create_room())
 
@@ -1486,7 +1505,11 @@ def on_history(data):
 
 @sio.event
 def disconnect():
+    if shutdown_event.is_set():
+        return
     def _apply():
+        if shutdown_event.is_set():
+            return
         state["connected"] = False
         shown = state["last_url"] or "เซิร์ฟเวอร์"
         addr_label.config(text=f"📍 {shown}  •  ⚠️ หลุดการเชื่อมต่อ กำลังต่อใหม่...")
@@ -1499,6 +1522,8 @@ def disconnect():
 
 @sio.event
 def connect_error(data):
+    if shutdown_event.is_set():
+        return
     # เซิร์ฟเวอร์ปฏิเสธพร้อมเหตุผล (เช่น รหัสเข้าระบบไม่ตรง) — ต้องบอกความจริง ไม่ใช่ "หาไม่เจอ"
     msg = data.get("message") if isinstance(data, dict) else (data if isinstance(data, str) else "")
     if msg:
@@ -1507,7 +1532,11 @@ def connect_error(data):
 
 @sio.event
 def connect():
+    if shutdown_event.is_set():
+        return
     def _apply():
+        if shutdown_event.is_set():
+            return
         state["connected"] = True
         shown = state["last_url"] or f"{MY_IP}:{PORT}"
         addr_label.config(text=f"📍 เซิร์ฟเวอร์: {shown}  •  ✅ เชื่อมต่อแล้ว")
@@ -1549,25 +1578,32 @@ def candidate_urls():
 
 
 def connect_worker():
+    if shutdown_event.is_set():
+        return
     if state.get("worker_running"):
         return  # มีตัวสแกนทำงานอยู่แล้ว
     state["worker_running"] = True
     try:
-        while not sio.connected:
+        while not shutdown_event.is_set() and not sio.connected:
             for url in candidate_urls():
-                if sio.connected:
+                if shutdown_event.is_set() or sio.connected:
                     return
                 try:
                     root.after(0, set_status, f"🔍 กำลังเชื่อมต่อ: {url}")
                     state["last_url"] = url
                     sio.connect(url, auth={"code": ACCESS_CODE}, wait_timeout=10)
+                    if shutdown_event.is_set():
+                        sio.disconnect()  # Exit may have begun while connect was in flight.
                     return
                 except Exception:
                     continue
+            if shutdown_event.is_set():
+                return
             root.after(0, set_status,
                        "❌ ยังไม่พบเซิร์ฟเวอร์ — เปิดโปรแกรมเซิร์ฟเวอร์ก่อน หรือใส่ IP/ลิงก์ในช่องด้านล่าง (กำลังลองใหม่อัตโนมัติ...)",
                        C["red"])
-            time.sleep(3)
+            if shutdown_event.wait(3):
+                return
     except Exception:
         pass  # หน้าต่างถูกปิดระหว่างรอ — จบ thread เงียบ ๆ
     finally:
@@ -1577,8 +1613,9 @@ def connect_worker():
 def reconnect_watchdog():
     # เปิดโอกาสให้ไลบรารีต่อ URL เดิมก่อน — ถ้าไม่สำเร็จ หยุดมันแล้วกลับไปสแกนทุกช่องทาง
     try:
-        time.sleep(12)
-        if not sio.connected:
+        if shutdown_event.wait(12):
+            return
+        if not shutdown_event.is_set() and not sio.connected:
             try:
                 sio.shutdown()
             except Exception:
@@ -1590,6 +1627,85 @@ def reconnect_watchdog():
         state["watchdog"] = False
 
 
+tray_icon = tray.Tray(resource_path("logo.ico"), f"🔔 {APP_NAME} — แอดมินทดลอง")
+_apply_and_restart = updater.apply_and_restart
+
+
+def apply_admin_update(new_path):
+    # A swap queued before Exit must not reopen the app during network cleanup.
+    if not shutdown_event.is_set():
+        return _apply_and_restart(new_path)
+
+
+def show_window():
+    if shutdown_event.is_set():
+        return
+    state["hidden"] = False
+    root.deiconify()
+    root.lift()
+    try:
+        root.focus_force()
+    except Exception:
+        pass
+
+
+def hide_window():
+    """Close hides the admin UI while its room and network connection stay alive."""
+    if shutdown_event.is_set():
+        return
+    state["hidden"] = bool(tray_icon.running)
+    if not tray_icon.running:
+        root.iconify()  # Keep a taskbar entry when the tray cannot be created.
+        return
+    root.withdraw()
+    if not state.get("tray_hint"):
+        state["tray_hint"] = True
+        tray_icon.notify("แอดมินยังทำงานอยู่ — คลิกไอคอนกระดิ่งเพื่อเปิด หรือคลิกขวาเพื่อออก",
+                         f"{APP_NAME} — แอดมิน")
+
+
+def _disconnect_and_close():
+    # Keep Tk responsive while Socket.IO waits for its background threads.
+    try:
+        sio.shutdown()
+    except Exception:
+        try:
+            sio.disconnect()
+        except Exception:
+            pass
+    finally:
+        try:
+            root.after(0, root.destroy)
+        except Exception:
+            pass
+
+
+def quit_app():
+    if shutdown_event.is_set():
+        return
+    shutdown_event.set()
+    sio.reconnection = False
+    state["connected"] = False
+    tray_icon.stop()
+    threading.Thread(target=_disconnect_and_close, daemon=True).start()
+
+
+def setup_tray():
+    updater.apply_and_restart = apply_admin_update
+    root.protocol("WM_DELETE_WINDOW", hide_window)
+    tray_icon.start([
+        ("เปิดหน้าต่างแอดมิน", lambda: root.after(0, show_window), {"default": True}),
+        None,
+        ("ออกจากโปรแกรมแอดมิน", lambda: root.after(0, quit_app)),
+    ])
+    updater.before_restart.append(tray_icon.hide_now)
+    updater.restart_failed.append(tray_icon.show_again)
+    updater.restart_args = lambda: ["--tray"] if state.get("hidden") else []
+    if START_HIDDEN:
+        hide_window()
+
+
+setup_tray()
 init_sound()
 show_lobby()
 _tick_countdown()
@@ -1605,7 +1721,10 @@ updater.watch_for_updates(root, "golden-bell-admin.exe", set_status,
                               for m in ((state.get("members_cache") or {}).get("members") or [])))
 root.mainloop()
 
+shutdown_event.set()
+sio.reconnection = False
+tray_icon.stop()
 try:
-    sio.disconnect()
+    sio.shutdown()
 except:
     pass

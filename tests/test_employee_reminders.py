@@ -74,6 +74,11 @@ class EmployeeReminderTests(unittest.TestCase):
             "update_tray": Mock(), "show_window": Mock(), "close_missed_notice": Mock(),
         }
         exec(self.code, self.ns)
+        # These are rendering/legacy-room tests. The real pilot gate/event chain
+        # is exercised separately in test_pilot_integration.py.
+        self.ns["pilot_checkin_alert"] = Mock(
+            side_effect=lambda alert, received: self.ns["show_checkin_popup"](alert))
+        self.ns["pilot_confirm_checkin"] = Mock()
 
     def make_window(self, *args, **kwargs):
         window = Mock()
@@ -214,11 +219,13 @@ class EmployeeReminderTests(unittest.TestCase):
         self.call("show_checkin_popup", {**alert, "away": True})
         self.assertEqual(self.play_checkin.call_count, 1)
 
-    def test_checkin_clear_remembers_round_without_new_popup_or_audio(self):
+    def test_checkin_clear_requests_personal_proof_without_new_popup_or_audio(self):
         self.call("show_checkin_popup", self.alert())
         self.call("close_checkin_popup", acked=True)
         self.call("on_checkin_alert_clear", {"round": 1})
-        self.assertEqual(self.checkin_state["cleared"], {"round": 1, "at": 1000.0})
+        self.drain_ui()
+        self.ns["pilot_confirm_checkin"].assert_called_once_with()
+        self.assertIsNone(self.checkin_state["cleared"])
         self.assertIsNone(self.checkin_state["win"])
         self.assertEqual(self.play_checkin.call_count, 1)
 

@@ -22,7 +22,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='กระดิ่งทองมรณะ-พนักงาน',
+    name='กระดิ่งทอง-พนักงาน-ทดลองเฉพาะเครื่องนี้',
     icon='assets/logo.ico',
     version='version_student.txt',
     debug=False,

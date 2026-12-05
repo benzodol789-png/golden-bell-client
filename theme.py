@@ -77,7 +77,7 @@ _state = {"name": "dark", "on_change": []}
 def _pref_file():
     # เก็บที่ %APPDATA% — โฟลเดอร์โปรแกรมอาจเขียนไม่ได้ (Program Files / ไดรฟ์อ่านอย่างเดียว)
     base = os.environ.get("APPDATA") or os.path.expanduser("~")
-    return os.path.join(base, "GoldenBell", "theme.txt")
+    return os.path.join(base, "GoldenBellLocalTrial", "theme.txt")
 
 
 def load_saved():

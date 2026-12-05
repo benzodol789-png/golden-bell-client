@@ -143,11 +143,16 @@ class StartupPolicyTests(unittest.TestCase):
                                    {"os": os, "app_dir": lambda: "unused"})
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"APPDATA": folder}):
             self.assertEqual(namespace["load_saved_name"](), "")
-            self.assertFalse((Path(folder) / "GoldenBellCheckin").exists())
-            saved = Path(folder) / "GoldenBellCheckin" / "user.txt"
+            self.assertFalse((Path(folder) / "GoldenBellLocalTrial").exists())
+            original = Path(folder) / "GoldenBellCheckin" / "user.txt"
+            original.parent.mkdir()
+            original.write_text("Production employee", encoding="utf-8")
+            self.assertEqual(namespace["load_saved_name"](), "")
+            saved = Path(folder) / "GoldenBellLocalTrial" / "user.txt"
             saved.parent.mkdir()
             saved.write_text("Employee", encoding="utf-8")
             self.assertEqual(namespace["load_saved_name"](), "Employee")
+            self.assertEqual(original.read_text(encoding="utf-8"), "Production employee")
 
     def test_policy_exit_precedes_window_socket_tray_mutex_and_update_cleanup(self):
         tree = ast.parse((CLIENT_ROOT / "student.py").read_text(encoding="utf-8-sig"))
