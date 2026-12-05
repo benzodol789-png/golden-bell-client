@@ -21,7 +21,7 @@ def load_module(filename):
 class ReleaseProfileTests(unittest.TestCase):
     def test_release_version_and_repositories_are_production(self):
         updater = load_module("updater")
-        self.assertEqual(updater.APP_VERSION, "3.6.19")
+        self.assertEqual(updater.APP_VERSION, "3.6.20")
         self.assertEqual(updater.GITHUB_REPO, "benzodol789-png/golden-bell-client")
         self.assertEqual(updater.API_LATEST, "https://api.github.com/repos/benzodol789-png/golden-bell-client/releases/latest")
         for name in ("student.py", "admin.py", "prefs.py", "theme.py"):

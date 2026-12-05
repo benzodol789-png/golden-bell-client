@@ -71,7 +71,10 @@ class ActivityClock:
                 or act not in {*QUOTAS, AT_SEAT} or stamp is None or stamp > wall + 5
                 or stamp < self.watermark):
             return False
-        if self.username is not None and name != self.username:
+        # The original source can change letter case without changing the person.
+        # Keep full-name equality, UID binding and event ordering; never match a
+        # short name, another suffix, or a merely similar employee name here.
+        if self.username is not None and name.casefold() != self.username.casefold():
             return False
         uid = info.get("user_id")
         if uid is not None and (isinstance(uid, bool) or not isinstance(uid, (str, int))):
@@ -233,7 +236,12 @@ class AttendanceGate:
                 return None
         else:
             self.initial_shown = self.reminder_shown = False
-            self.monotonic_deadline = None if waiting else mono + deadline - wall
+            # HTTP Date is quantized to whole seconds. A valid fresh window can
+            # therefore look slightly longer than600s even after calibration.
+            # Cap only this first monotonic anchor inside the already accepted
+            # one-second tolerance. Preserve the original server deadline/ID and
+            # never refresh the anchor from duplicate or saved remaining values.
+            self.monotonic_deadline = None if waiting else mono + min(600.0, deadline - wall)
         self.alert, self.parts = dict(alert), parts
         self.away = bool(alert.get("away")) or waiting
         if waiting or self.away or self.monotonic_deadline <= mono:

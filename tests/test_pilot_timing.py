@@ -1,9 +1,11 @@
 """Source-event ordering, disconnects and returned-employee reminder boundaries."""
 from datetime import datetime, timezone
+from email.utils import format_datetime
 import json
 import unittest
 
 from pilot_timing import ActivityClock, AttendanceGate, source_timestamp
+from pilot_clock import SourceClock
 
 
 WALL = datetime(2026, 12, 5, 13, tzinfo=timezone.utc).timestamp()
@@ -116,8 +118,90 @@ class ActivityClockTests(unittest.TestCase):
         self.assertEqual(source_timestamp("2026-12-05T20:00:00+07:00"), WALL)
         self.assertEqual(source_timestamp("2026-12-05T13:00:00Z"), WALL)
 
+    def test_case_only_return_is_same_person_but_uid_and_time_guards_stay_strict(self):
+        old_name, new_name = "ODOL-MUNICH-IOS123", "ODOL-MUNICH-iOS123"
+        self.clock.accept(person(username=old_name, user_id="12"), 100, WALL)
+        for info in (
+                person("กลับที่นั่ง", WALL + 1, username=new_name, user_id="13"),
+                person("กลับที่นั่ง", WALL + 1, username=new_name),
+                person("กลับที่นั่ง", WALL - 1, username=new_name, user_id="12"),
+                person("กลับที่นั่ง", WALL + 10, username=new_name, user_id="12"),
+                person("กลับที่นั่ง", WALL + 1, username="MUNICH", user_id="12"),
+                person("กลับที่นั่ง", WALL + 1, username="ODOL-MUNICH-EE89", user_id="12")):
+            self.assertFalse(self.clock.accept(info, 101, WALL + 1))
+            self.assertTrue(self.clock.view(101)["active"])
+        self.assertTrue(self.clock.accept(
+            person("กลับที่นั่ง", WALL + 1, username=new_name, user_id="12"), 101, WALL + 1))
+        self.assertFalse(self.clock.view(101)["active"])
+        self.assertEqual(self.clock.user_id, "12")
+        self.assertEqual(self.clock.username, new_name)
+
+    def test_case_only_duplicate_retains_original_event_id_deadline_and_warning_state(self):
+        self.clock.accept(person(username="ODOL-MUNICH-IOS123", user_id="12"), 100, WALL)
+        self.clock.warning_due(365)
+        original = dict(self.clock.event)
+        self.assertTrue(self.clock.accept(
+            person(username="ODOL-MUNICH-iOS123", user_id="12"), 366, WALL + 266))
+        self.assertEqual(self.clock.event, original)
+        self.assertEqual(self.clock.warned, {"near"})
+        self.assertIsNone(self.clock.warning_due(367))
+        # A genuinely newer event adopts the source spelling and its own clock.
+        self.assertTrue(self.clock.accept(
+            person("กินข้าว", WALL + 267, username="ODOL-MUNICH-iOS123", user_id="12"),
+            367, WALL + 267))
+        self.assertNotEqual(self.clock.event["event_id"], original["event_id"])
+
 
 class AttendanceGateTests(unittest.TestCase):
+    def test_http_date_quantization_does_not_suppress_initial_or_delay_return_reminder(self):
+        for rnd in (1, 2, 3):
+            for generation in (0, 1):
+                with self.subTest(round=rnd, generation=generation):
+                    clock = SourceClock(wall=lambda: WALL, monotonic=lambda: 100.0)
+                    header = format_datetime(datetime.fromtimestamp(WALL, timezone.utc), usegmt=True)
+                    self.assertTrue(clock.accept_date(header, 100.0, 100.02))
+                    self.assertAlmostEqual(clock.uncertainty, .51)
+                    received = 100.03
+                    packet = alert(generation, WALL + .93 + 600, round=rnd,
+                                   alert_id=f"EMPLOYEE|2026-12-05|night|{rnd}|{generation}")
+                    original_packet = dict(packet)
+                    self.assertGreater(packet["deadline"] - clock.now(received), 600.001)
+                    gate = AttendanceGate()
+                    popup = gate.accept(packet, received, clock.now(received))
+                    if generation == 0:
+                        self.assertEqual(popup["remaining"], 600)
+                        self.assertFalse(popup["reminder"])
+                    else:
+                        self.assertIsNone(popup)
+                    self.assertEqual(packet, original_packet)
+                    self.assertEqual(gate.alert, original_packet)
+                    anchored = received + 600
+                    self.assertEqual(gate.monotonic_deadline, anchored)
+                    self.assertIsNone(gate.accept(packet, received + 100, clock.now(received + 100)))
+                    self.assertEqual(gate.monotonic_deadline, anchored)
+                    self.assertIsNone(gate.tick(received + 419.99))
+                    reminder = gate.tick(received + 420)
+                    self.assertTrue(reminder["reminder"])
+                    self.assertEqual(reminder["remaining"], 180)
+                    self.assertIsNone(gate.tick(anchored))
+
+    def test_deadline_tolerance_stays_bounded_and_expired_saved_remaining_cannot_restart(self):
+        accepted = AttendanceGate()
+        packet = alert(deadline=WALL + 601)
+        self.assertEqual(accepted.accept(packet, 100, WALL)["remaining"], 600)
+        self.assertEqual(accepted.alert["deadline"], WALL + 601)
+        self.assertEqual(accepted.monotonic_deadline, 700)
+        rejected = AttendanceGate()
+        self.assertIsNone(rejected.accept(alert(deadline=WALL + 601.001), 100, WALL))
+        self.assertIsNone(rejected.alert)
+        expired = AttendanceGate()
+        self.assertIsNone(expired.accept(alert(deadline=WALL - 1, remaining=600), 100, WALL))
+        self.assertIsNone(expired.tick(101))
+        restored = AttendanceGate()
+        self.assertTrue(restored.load(expired.dump(), 200, WALL + 100))
+        self.assertIsNone(restored.tick(200))
+        self.assertLess(restored.monotonic_deadline, 200)
+
     def test_at_seat_initial_and_seven_minute_reminder(self):
         gate = AttendanceGate()
         first = gate.accept(alert(), 100, WALL)

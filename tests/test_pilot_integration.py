@@ -171,6 +171,32 @@ class PilotIntegrationTests(unittest.TestCase):
         self.assertTrue(self.ns["pilot_activity"].view(110)["active"])
         self.assertTrue(self.ns["pilot_attendance"].away)
 
+    def test_case_only_return_and_duplicate_refresh_personal_status(self):
+        self.member(person())
+        returned = {**person("กลับที่นั่ง", 20), "username": "employee"}
+        self.member(returned, 120)
+        self.assertFalse(self.ns["pilot_activity"].view(120)["active"])
+        self.assertFalse(self.ns["pilot_attendance"].away)
+        # A repeated seat timestamp is not a new event, but its check-in colors
+        # still belong to this same verified person and must stay fresh.
+        self.member({**returned, "username": "EMPLOYEE"}, 130)
+        self.assertEqual(self.ns["pilot_state"]["last_status"], 130)
+        self.checkin(alert(deadline=WALL + 630))
+        self.ns["show_checkin_popup"].assert_called_once()
+
+    def test_subsecond_clock_offset_does_not_drop_initial_round_popup(self):
+        self.ns["pilot_clock"] = SourceClock(lambda: WALL - 0.5, self.time.monotonic)
+        self.member(person("กลับที่นั่ง", -10))
+        self.checkin(alert())
+        self.ns["show_checkin_popup"].assert_called_once()
+        popup = self.ns["show_checkin_popup"].call_args.args[0]
+        self.assertEqual(popup["remaining"], 600)
+        self.assertEqual(popup["deadline"], WALL + 600)
+        self.member(person("กลับที่นั่ง", -10, rounds=["green", "gray", "gray"]), 160)
+        self.time.value = 520
+        self.call("pilot_tick")
+        self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
+
     def test_waiting_and_return_are_silent_until_seven_minutes(self):
         self.member(person())
         self.checkin(alert(deadline=None, waiting_for_return=True, away=True))

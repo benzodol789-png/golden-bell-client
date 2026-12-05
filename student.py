@@ -1135,7 +1135,9 @@ def pilot_member_status(info, received):
         close_break_popup()
         break_state["acked"] = None
     if (isinstance(info, dict) and info.get("match") == "ok"
-            and info.get("username") == pilot_activity.username
+            and isinstance(info.get("username"), str)
+            and isinstance(pilot_activity.username, str)
+            and info["username"].casefold() == pilot_activity.username.casefold()
             and info.get("source_mode", "live") == "live"
             and not info.get("snapshot_mode")
             and info.get("status_source", "legacy_readonly") == "legacy_readonly"):
