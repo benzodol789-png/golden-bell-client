@@ -20,10 +20,21 @@ import theme    # 🎨 ระบบธีม มืด/สว่าง
 import updater  # 🔄 ระบบอัพเดทโปรแกรมจาก GitHub Releases
 import tray     # ถาดไอคอนแอดมิน; ไม่ตั้งเปิดอัตโนมัติหรือสร้าง mutex
 
-updater.cleanup_old()  # ลบไฟล์ .old ที่ค้างจากการอัพเดทรอบก่อน
-
-SILENT_UPDATE = "--silent-update" in sys.argv[1:]
+SILENT_UPDATE = updater.is_silent_update_launch()
 START_HIDDEN = SILENT_UPDATE or "--tray" in sys.argv[1:]
+updater.cleanup_old()  # ตรวจการเริ่มจาก updater ก่อนเก็บไฟล์รุ่นเก่า
+
+
+def restored_admin_argument(flag, argv=None):
+    """Restore only arguments passed by the updater, never an employee's room."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not (SILENT_UPDATE or "--interactive-update" in args):
+        return ""
+    try:
+        value = args[args.index(flag) + 1]
+        return value if value and not value.startswith("--") and len(value) <= 512 else ""
+    except (ValueError, IndexError):
+        return ""
 
 APP_NAME = "กระดิ่งทอง มรณะ"
 
@@ -277,7 +288,7 @@ STATUS_TH = {
 root = tk.Tk()
 if START_HIDDEN:
     root.withdraw()
-root.title(f"🔔 {APP_NAME} — แอดมิน (รุ่นทดลองเฉพาะเครื่องนี้)")
+root.title(f"🔔 {APP_NAME} — แอดมิน")
 root.resizable(True, True)  # ขนาดจริงคำนวณจากเนื้อหาใน refit()
 root.configure(bg=C["bg"])
 
@@ -289,7 +300,7 @@ except:
 
 sio = socketio.Client(reconnection=True, reconnection_attempts=0, reconnection_delay=1)
 shutdown_event = threading.Event()
-state = {"connected": False, "room": None, "rooms": [], "members": [],
+state = {"connected": False, "room": restored_admin_argument("--restore-admin-room") or None, "rooms": [], "members": [],
          "manual_ip": "", "last_url": "", "worker_running": False, "watchdog": False,
          "admin_name": ""}  # ✅ เพิ่มชื่อแอดมิน
 
@@ -328,6 +339,7 @@ admin_name_entry = tk.Entry(admin_entry_frame, font=F_BOLD, bg=C["field"],
                             fg=C["text"], insertbackground=C["gold"],
                             width=20, bd=0, relief="flat", justify="center")
 admin_name_entry.pack(ipady=5, ipadx=4)
+admin_name_entry.insert(0, restored_admin_argument("--restore-admin-name"))
 
 # ✅ ไม่ใส่ค่าเริ่มต้น — บังคับให้แอดมินพิมพ์ชื่อตัวเองก่อนเรียกเช็คชื่อ ประวัติจะได้บอกว่าใครกด
 #    แต่ใส่ข้อความจางๆ บอกว่าต้องพิมพ์อะไร แล้วหายเองตอนคลิก
@@ -631,7 +643,7 @@ def show_lobby():
     state["members_cache"] = None
     room_view.pack_forget()
     lobby.pack(fill="both", expand=True)
-    root.title(f"🔔 {APP_NAME} — แอดมิน (รุ่นทดลองเฉพาะเครื่องนี้)")
+    root.title(f"🔔 {APP_NAME} — แอดมิน")
     refit()
 
 
@@ -639,7 +651,7 @@ def show_room(room):
     lobby.pack_forget()
     room_view.pack(fill="both", expand=True)
     room_name_label.config(text=f"📌 ห้อง: {room}")
-    root.title(f"🔔 {APP_NAME} — ห้อง {room} (รุ่นทดลองเฉพาะเครื่องนี้)")
+    root.title(f"🔔 {APP_NAME} — ห้อง {room}")
     refit()
 
 
@@ -1626,14 +1638,23 @@ def reconnect_watchdog():
         state["watchdog"] = False
 
 
-tray_icon = tray.Tray(resource_path("logo.ico"), f"🔔 {APP_NAME} — แอดมินทดลอง")
+tray_icon = tray.Tray(resource_path("logo.ico"), f"🔔 {APP_NAME} — แอดมิน")
 _apply_and_restart = updater.apply_and_restart
 
 
-def apply_admin_update(new_path):
+def apply_admin_update(new_path, *args, **kwargs):
     # A swap queued before Exit must not reopen the app during network cleanup.
     if not shutdown_event.is_set():
-        return _apply_and_restart(new_path)
+        return _apply_and_restart(new_path, *args, **kwargs)
+
+
+def admin_restart_args():
+    args = ["--silent-update"] if SILENT_UPDATE else (["--tray"] if state.get("hidden") else [])
+    if state.get("room"):
+        args += ["--restore-admin-room", state["room"]]
+    if state.get("admin_name"):
+        args += ["--restore-admin-name", state["admin_name"]]
+    return args
 
 
 def show_window():
@@ -1699,8 +1720,7 @@ def setup_tray():
     ])
     updater.before_restart.append(tray_icon.hide_now)
     updater.restart_failed.append(tray_icon.show_again)
-    updater.restart_args = lambda: (["--silent-update"] if SILENT_UPDATE else
-                                    (["--tray"] if state.get("hidden") else []))
+    updater.restart_args = admin_restart_args
     if START_HIDDEN:
         hide_window(notify=not SILENT_UPDATE)
 

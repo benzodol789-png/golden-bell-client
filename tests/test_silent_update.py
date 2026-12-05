@@ -36,6 +36,7 @@ def flags(name, argv):
              and any(isinstance(target, ast.Name) and target.id in {"SILENT_UPDATE", "START_HIDDEN"}
                      for target in node.targets)]
     namespace = {"sys": SimpleNamespace(argv=[name, *argv]),
+                 "updater": SimpleNamespace(is_silent_update_launch=lambda: "--silent-update" in argv),
                  "startup_policy": SimpleNamespace(automatic_launch=lambda args: "--autostart" in args)}
     run_nodes(nodes, namespace)
     return namespace
@@ -70,7 +71,7 @@ class SilentUpdateTests(unittest.TestCase):
               "updater": SimpleNamespace(before_restart=[], restart_failed=[], restart_args=None),
               "apply_admin_update": Mock(), "APP_NAME": "Trial", "quit_app": Mock()}
         ns["shutdown_event"].is_set.return_value = False
-        functions("admin.py", {"setup_tray", "hide_window", "show_window"}, ns)
+        functions("admin.py", {"setup_tray", "hide_window", "show_window", "admin_restart_args"}, ns)
         return ns
 
     def test_admin_silent_start_has_no_balloon_but_later_manual_hide_can_notify(self):

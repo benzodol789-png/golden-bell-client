@@ -4,8 +4,8 @@
 import json
 import os
 
-# A fresh trial starts without production identity or room preferences.
-_FOLDER = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "GoldenBellLocalTrial")
+# Preserve the installed application's preferences; timer state has its own file.
+_FOLDER = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "GoldenBell")
 _FILE = os.path.join(_FOLDER, "prefs.json")
 _TIMER_FILE = os.path.join(_FOLDER, "employee-timers.json")
 _cache = None

@@ -14,6 +14,7 @@ class AdminTrayTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         names = {"show_window", "hide_window", "quit_app", "_disconnect_and_close", "setup_tray",
+                 "admin_restart_args", "restored_admin_argument",
                  "apply_admin_update", "connect_worker", "reconnect_watchdog", "connect", "disconnect", "connect_error"}
         tree = ast.parse(SOURCE.read_text(encoding="utf-8-sig"))
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
@@ -89,7 +90,7 @@ class AdminTrayTests(unittest.TestCase):
         self.ns["START_HIDDEN"] = True
         self.ns["setup_tray"]()
         self.root.withdraw.assert_called_once_with()
-        self.assertEqual(self.updater.restart_args(), ["--tray"])
+        self.assertEqual(self.updater.restart_args(), ["--tray", "--restore-admin-room", "Existing room"])
         for hook in self.updater.before_restart:
             hook()
         self.tray.hide_now.assert_called_once_with()
@@ -98,14 +99,31 @@ class AdminTrayTests(unittest.TestCase):
         self.tray.show_again.assert_called_once_with()
         self.assertFalse(self.stop.is_set())
         self.ns["show_window"]()
-        self.assertEqual(self.updater.restart_args(), [])
+        self.assertEqual(self.updater.restart_args(), ["--restore-admin-room", "Existing room"])
 
     def test_hidden_start_falls_back_to_taskbar_without_tray(self):
         self.ns["START_HIDDEN"] = True
         self.tray.running = False
         self.ns["setup_tray"]()
         self.root.iconify.assert_called_once_with()
-        self.assertEqual(self.updater.restart_args(), [])
+        self.assertEqual(self.updater.restart_args(), ["--restore-admin-room", "Existing room"])
+
+    def test_update_restores_only_explicit_own_session_and_preserves_room_spaces(self):
+        self.state["admin_name"] = "Fixture admin"
+        self.ns["SILENT_UPDATE"] = True
+        args = self.ns["admin_restart_args"]()
+        self.assertEqual(self.ns["restored_admin_argument"]("--restore-admin-room", args), "Existing room")
+        self.assertEqual(self.ns["restored_admin_argument"]("--restore-admin-name", args), "Fixture admin")
+        self.ns["SILENT_UPDATE"] = False
+        self.assertEqual(self.ns["restored_admin_argument"]("--restore-admin-room", ["--restore-admin-room", "Not restored"]), "")
+        self.assertEqual(self.ns["restored_admin_argument"]("--restore-admin-room", ["--interactive-update", "--restore-admin-room", "Manual update room"]), "Manual update room")
+
+    def test_first_upgrade_or_incomplete_restore_args_never_borrows_employee_room(self):
+        self.ns["SILENT_UPDATE"] = True
+        for args in ([], ["--restore-admin-room"], ["--restore-admin-room", "--tray"]):
+            self.assertEqual(self.ns["restored_admin_argument"]("--restore-admin-room", args), "")
+        self.state["room"] = None
+        self.assertNotIn("--restore-admin-room", self.ns["admin_restart_args"]())
 
     def test_exit_is_idempotent_and_stops_reconnection_before_worker(self):
         self.ns["quit_app"]()

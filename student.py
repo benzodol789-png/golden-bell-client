@@ -22,10 +22,10 @@ from pilot_timing import ActivityClock, AttendanceGate
 from pilot_clock import SourceClock
 from pilot_lobby_feed import read_person
 
-APP_NAME = "กระดิ่งทอง — ทดลองเฉพาะเครื่องนี้"
+APP_NAME = "กระดิ่งทอง มรณะ"
 
 # 🖥️ เปิดแบบซ่อนไว้ที่ถาดไอคอน — Windows เปิดให้เองตอนเปิดเครื่อง (และตอนรีสตาร์ทหลังอัพเดทขณะซ่อนอยู่)
-SILENT_UPDATE = "--silent-update" in sys.argv[1:]
+SILENT_UPDATE = updater.is_silent_update_launch()
 START_HIDDEN = SILENT_UPDATE or "--tray" in sys.argv[1:] or startup_policy.automatic_launch(sys.argv[1:])
 
 
@@ -146,7 +146,7 @@ def discover_servers(wait=1.0):
 # ========== จำชื่อพนักงานไว้ในเครื่อง — เปิดครั้งต่อไปไม่ต้องพิมพ์ใหม่ ==========
 def name_store_path(create=True):
     base = os.environ.get("APPDATA") or app_dir()
-    folder = os.path.join(base, "GoldenBellLocalTrial")
+    folder = os.path.join(base, "GoldenBellCheckin")
     try:
         if create:
             os.makedirs(folder, exist_ok=True)
@@ -189,7 +189,7 @@ if startup_policy.should_skip_startup(sys.argv[1:], load_saved_name(), _startup_
 updater.cleanup_old()  # ให้การเริ่มข้ามวันหยุดจบก่อนแตะไฟล์เก่าของ updater
 
 # 🔒 เปิดได้ทีละตัว — หลังผ่านกติกาวันหยุดแล้วจึงจองตัวล็อกของโปรแกรม
-_instance = tray.SingleInstance("GoldenBell.LocalTrial.Employee" + ("" if getattr(sys, "frozen", False) else ".dev"))
+_instance = tray.SingleInstance("GoldenBell.Employee" + ("" if getattr(sys, "frozen", False) else ".dev"))
 if not os.environ.get("ODOL_MULTI") and not _instance.acquire():
     if not START_HIDDEN:
         _instance.signal_existing()
@@ -2014,7 +2014,7 @@ updater.watch_for_updates(root, "golden-bell-employee.exe", set_status,
 
 
 # ========== 🖥️ ถาดไอคอน — กด ✕ แล้วโปรแกรมยังทำงานต่อ (รับการเรียกเช็คชื่อ/ป้ายเตือนได้ครบเหมือนเดิม) ==========
-AUTOSTART_NAME = "GoldenBellLocalTrialEmployee"  # Trial never registers Windows startup.
+AUTOSTART_NAME = "GoldenBellEmployee"
 tray_icon = tray.Tray(resource_path("logo.ico"), f"🔔 {APP_NAME}")
 
 
@@ -2076,22 +2076,29 @@ def quit_app():
 
 
 def toggle_autostart():
-    messagebox.showinfo("รุ่นทดลอง", "รุ่นทดลองเปิดด้วยตนเอง และไม่เปลี่ยนการเปิดอัตโนมัติของโปรแกรมหลัก")
+    on = not prefs.get("autostart", True)
+    prefs.set("autostart", on)
+    tray.set_autostart(AUTOSTART_NAME, on)
+    tray_icon.update_menu()
+    tray_icon.notify("เปิดเครื่องครั้งหน้า โปรแกรมจะเปิดขึ้นมาเอง" if on
+                     else "ปิดแล้ว — เปิดเครื่องครั้งหน้าต้องเปิดโปรแกรมเอง", APP_NAME)
 
 
 root.protocol("WM_DELETE_WINDOW", hide_window)
 tray_icon.start([
     ("เปิดหน้าต่าง", lambda: root.after(0, show_window), {"default": True}),
+    ("เปิดโปรแกรมเองตอนเปิดเครื่อง", lambda: root.after(0, toggle_autostart),
+     {"checked": lambda: prefs.get("autostart", True)}),
     None,
     ("ออกจากโปรแกรม", lambda: root.after(0, quit_app)),
 ])
 update_tray()
 _instance.listen(lambda: root.after(0, show_window))  # มีคนกดเปิดโปรแกรมซ้ำ → โชว์หน้าต่างตัวนี้แทน
-# Local trial does not change Windows startup or the installed employee app.
+tray.set_autostart(AUTOSTART_NAME, prefs.get("autostart", True))
 
 # อัพเดทแล้วเปิดตัวใหม่: ปล่อยตัวล็อก + เก็บไอคอนก่อน (ตัวใหม่เปิดได้ทันที ไม่มีไอคอนผีค้างที่ถาด)
 # ตอนซ่อนอยู่ ตัวใหม่ก็เปิดแบบซ่อนต่อ ไม่เด้งหน้าต่างขึ้นมาเอง
-updater.before_restart += [tray_icon.hide_now, _instance.release]
+updater.before_restart += [pilot_save, tray_icon.hide_now, _instance.release]
 updater.restart_failed += [_instance.acquire, tray_icon.show_again]
 updater.restart_args = lambda: (["--silent-update"] if SILENT_UPDATE else
                                 (["--tray"] if root.state() == "withdrawn" else []))
