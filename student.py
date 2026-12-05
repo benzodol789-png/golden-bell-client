@@ -454,7 +454,8 @@ except:
 
 sio = socketio.Client(reconnection=True, reconnection_attempts=0, reconnection_delay=1)
 state = {"connected": False, "room": None, "name": "", "popup": None, "manual_ip": "",
-         "worker_running": False, "watchdog": False, "confirm_waiting": False}
+         "worker_running": False, "watchdog": False, "confirm_waiting": False,
+         "join_waiting": False, "join_attempt": 0}
 
 # ---------- ส่วนหัว ----------
 header = tk.Frame(root, bg=C["panel"], height=80)
@@ -1537,8 +1538,50 @@ def join_selected():
 
 
 def join_room(room, name):
+    if not state["connected"] or not sio.connected:
+        set_status("⚠️ ยังไม่ได้เชื่อมต่อเซิร์ฟเวอร์ กรุณารอหรือกดเชื่อมต่อ", C["amber"])
+        return
     state["name"] = name
-    sio.emit("join_room_member", {"room": room, "name": name, "version": updater.APP_VERSION})
+    state["join_waiting"] = True
+    state["join_attempt"] = int(state.get("join_attempt") or 0) + 1
+    attempt = state["join_attempt"]
+    set_status(f"🚪 กำลังเข้าห้อง {room}...", C["amber"])
+
+    def on_ack(response=None):
+        def _apply():
+            if attempt != state["join_attempt"]:
+                return
+            state["join_waiting"] = False
+            if isinstance(response, dict) and response.get("ok"):
+                set_status(f"กำลังเปิดห้อง {room}...")
+                return
+            msg = (response or {}).get("msg", "เข้าห้องไม่สำเร็จ กรุณาลองอีกครั้ง") if isinstance(response, dict) else str(response or "")
+            set_status(f"⚠️ {msg or 'เข้าห้องไม่สำเร็จ กรุณาลองอีกครั้ง'}", C["amber"])
+        root.after(0, _apply)
+
+    def on_timeout():
+        def _apply():
+            if attempt != state["join_attempt"] or not state["join_waiting"]:
+                return
+            state["join_waiting"] = True
+            set_status("⚠️ เซิร์ฟเวอร์ตอบช้า กำลังส่งคำขอเข้าห้องอีกครั้ง...", C["amber"])
+            try:
+                sio.emit("join_room_member",
+                         {"room": room, "name": name, "version": updater.APP_VERSION},
+                         callback=on_ack)
+            except Exception:
+                state["join_waiting"] = False
+                set_status("⚠️ ส่งคำขอเข้าห้องไม่สำเร็จ — กดเข้าห้องอีกครั้ง", C["amber"])
+        root.after(0, _apply)
+
+    try:
+        sio.emit("join_room_member",
+                 {"room": room, "name": name, "version": updater.APP_VERSION},
+                 callback=on_ack)
+        root.after(8000, on_timeout)
+    except Exception:
+        state["join_waiting"] = False
+        set_status("⚠️ ส่งคำขอเข้าห้องไม่สำเร็จ — กดเข้าห้องอีกครั้ง", C["amber"])
 
 
 # 🚪 เข้าห้องเดิมให้เอง — เปิดเครื่องแล้วโปรแกรมเปิดขึ้นมาเอง ก็พร้อมรับการเรียกเช็คชื่อทันทีโดยไม่ต้องกดอะไร
@@ -1822,6 +1865,8 @@ def on_room_state(data):
 @sio.on("joined_room")
 def on_joined(data):
     def _apply():
+        state["join_waiting"] = False
+        state["join_attempt"] = int(state.get("join_attempt") or 0) + 1
         close_popup()  # popup ค้างจากห้องเก่า/รอบเก่า ใช้ไม่ได้แล้ว
         if data["room"] != state["room"]:
             status_info["people"] = {}  # สถานะของห้องเก่า — รอของห้องใหม่ส่งมา
