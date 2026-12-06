@@ -1,21 +1,24 @@
 # -*- coding: utf-8 -*-
 """User-initiated QR auth and read-only Telegram group list for the admin.
 
-Own fresh StringSession and Windows DPAPI file. No original connector session is
-reused. No message sends, joins, read acknowledgements, or employee-reader calls.
+New logins use the central QR broker with an independent session per admin.
+Existing local admin sessions remain usable. Original reader sessions are never
+imported or uploaded. No message sends, joins, or employee-reader calls.
 """
 import asyncio
 from datetime import datetime, timezone
 import logging
 import queue
 import threading
+import time
 import tkinter as tk
 from tkinter import simpledialog
 
 from theme import C
-from telegram_admin_credentials import (SessionLease, load_admin_session,
-                                        read_api_app, save_admin_session, admin_path,
-                                        validate_api_app)
+from telegram_admin_credentials import SessionLease, load_admin_session
+from telegram_admin_broker import (BrokerClient, BrokerError, clean_catalog,
+                                   valid_account_id, valid_token)
+from telegram_admin_broker_credentials import load_broker_account, save_broker_account
 
 MAX_DIALOGS = 1000
 _windows = {}
@@ -94,10 +97,8 @@ class AdminTelegram(tk.Toplevel):
         self._photo = None
         self._last_catalog = None
         self._busy = False
-        self._api_input = None
-        self.api_id = tk.StringVar()
-        self.api_hash = tk.StringVar()
-        self.status = tk.StringVar(value="กดเชื่อมต่อ แล้วสแกน QR ด้วย Telegram บนมือถือ")
+        self._force_new = False
+        self.status = tk.StringVar(value="กำลังเตรียมการเชื่อมต่อ Telegram…")
         title = tk.Label(self, text="เชื่อมต่อ Telegram", font=("Leelawadee UI", 20, "bold"),
                          bg=C["panel"], fg=C["gold_light"])
         title.pack(anchor="w", padx=24, pady=(20, 5))
@@ -105,24 +106,15 @@ class AdminTelegram(tk.Toplevel):
                  bg=C["panel"], fg=C["muted"]).pack(anchor="w", padx=24)
         bottom = tk.Frame(self, bg=C["panel"])
         bottom.pack(side="bottom", fill="x", padx=24, pady=18)
-        self.connect_button = self._button(bottom, "เชื่อมต่อ / โหลดกลุ่ม", self.start)
+        self.connect_button = self._button(bottom, "โหลดกลุ่ม / ลองใหม่", self.start)
         self.connect_button.pack(side="left")
         self._button(bottom, "ปิด", self.close).pack(side="right")
+        self.account_button = self._button(self, "สแกน QR / เปลี่ยนบัญชี", lambda: self.start(force_new=True))
+        self.account_button.pack(side="bottom", anchor="w", padx=24, pady=(0, 5))
         self.status_label = tk.Label(self, textvariable=self.status, font=("Leelawadee UI", 11),
                                    fg=C["gold_light"], bg=C["panel"], wraplength=500, justify="left")
         self.status_label.pack(side="bottom", fill="x", padx=24, pady=8)
-        self.api_frame = tk.Frame(self, bg=C["panel"])
-        tk.Label(self.api_frame, text="เครื่องนี้ยังไม่มี API สำหรับ Telegram\nกรอก API ID / API Hash จาก my.telegram.org/apps",
-                 font=("Leelawadee UI", 10), bg=C["panel"], fg=C["muted"], justify="left").grid(
-                     row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
-        for row, (label, variable) in enumerate((("API ID", self.api_id), ("API Hash", self.api_hash)), 1):
-            tk.Label(self.api_frame, text=label, bg=C["panel"], fg=C["text"], font=("Leelawadee UI", 10)).grid(
-                row=row, column=0, sticky="w", padx=(0, 12), pady=3)
-            tk.Entry(self.api_frame, textvariable=variable, show="*" if row == 2 else "", width=38,
-                     bg=C["field"], fg=C["text"], insertbackground=C["gold"], font=("Leelawadee UI", 10)).grid(
-                         row=row, column=1, sticky="ew", pady=3)
-        self.api_frame.columnconfigure(1, weight=1)
-        self.qr_label = tk.Label(self, text="QR จะปรากฏที่นี่เมื่อกดเชื่อมต่อ", font=("Leelawadee UI", 12),
+        self.qr_label = tk.Label(self, text="กำลังเตรียม QR…", font=("Leelawadee UI", 12),
                                  fg=C["muted"], bg=C["field"], width=34, height=16)
         self.qr_label.pack(padx=24, pady=20)
         tk.Label(self, text="มือถือ → Telegram → การตั้งค่า → อุปกรณ์\n→ เชื่อมต่ออุปกรณ์ แล้วสแกน QR\n\nอ่านรายชื่อกลุ่มเท่านั้น ไม่ส่งข้อความเข้ากลุ่ม",
@@ -130,11 +122,7 @@ class AdminTelegram(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.bind("<Destroy>", self._destroyed, add="+")
         self.after(100, self._poll)
-        try:
-            if admin_path().exists():
-                self.after(250, self.start)
-        except OSError:
-            pass
+        self.after(250, self.start)
 
     def _button(self, parent, text, command):
         return tk.Button(parent, text=text, command=command, font=("Leelawadee UI", 10, "bold"),
@@ -150,20 +138,16 @@ class AdminTelegram(tk.Toplevel):
             except (tk.TclError, RuntimeError):
                 pass
 
-    def start(self):
+    def start(self, force_new=False):
         if self._closed or self._busy or (self._thread and self._thread.is_alive()):
             return
-        self._api_input = None
-        if self.api_frame.winfo_manager():
-            try:
-                self._api_input = validate_api_app(self.api_id.get(), self.api_hash.get())
-            except ValueError as error:
-                self.status.set(str(error))
-                return
-            self.api_frame.pack_forget()
+        self._force_new = bool(force_new)
         self._busy = True
         self._stop.clear()
         self.connect_button.configure(state="disabled")
+        self.account_button.configure(state="disabled")
+        self._photo = None
+        self.qr_label.configure(image="", text="กำลังเชื่อมต่อ…", width=34, height=16)
         self.status.set("กำลังเชื่อมต่อ Telegram…")
         self._thread = threading.Thread(target=self._worker, daemon=True, name="admin-telegram-groups")
         self._thread.start()
@@ -197,17 +181,26 @@ class AdminTelegram(tk.Toplevel):
             pass
         except Exception as error:
             kind = type(error).__name__
-            if kind == "FloodWaitError":
+            if isinstance(error, BrokerError):
+                messages = {
+                    "invalid_token": "การเชื่อมต่อหมดอายุ กดสแกน QR / เปลี่ยนบัญชีเพื่อเชื่อมต่อใหม่",
+                    "flow_not_found": "QR นี้ใช้ไม่ได้แล้ว กดสแกน QR เพื่อเริ่มใหม่",
+                    "flow_expired": "หมดเวลารอสแกน QR กดสแกน QR เพื่อเริ่มใหม่",
+                    "rate_limited": "มีการเชื่อมต่อหลายครั้ง กรุณารอสักครู่แล้วลองใหม่",
+                    "flood_wait": "Telegram ให้รอก่อนเชื่อมต่อใหม่ กรุณาลองอีกครั้งภายหลัง",
+                    "invalid_password": "รหัสผ่านยืนยันสองขั้นตอนไม่ถูกต้อง กรุณาเชื่อมต่ออีกครั้ง",
+                    "cancelled": "ยกเลิกการเชื่อมต่อแล้ว กดสแกน QR เพื่อเริ่มใหม่",
+                }
+                self._put("error", messages.get(error.code, "เชื่อมต่อ Telegram ไม่สำเร็จ ตรวจเครือข่ายแล้วกดลองใหม่"))
+            elif kind == "FloodWaitError":
                 seconds = max(1, min(int(getattr(error, "seconds", 60)), 86400))
                 self._put("error", f"Telegram ให้รอ {seconds} วินาทีก่อนเชื่อมต่อใหม่")
             elif kind in ("PasswordHashInvalidError", "SessionPasswordNeededError"):
                 self._put("error", "รหัสผ่านยืนยันสองขั้นตอนไม่ถูกต้อง กรุณาเชื่อมต่ออีกครั้ง")
-            elif kind in ("ApiIdInvalidError", "ApiIdPublishedFloodError"):
-                self._put("api_required", "Telegram ไม่รับ API ID / API Hash นี้ กรุณาตรวจค่าจาก my.telegram.org/apps")
             elif kind == "RuntimeError":
                 self._put("error", "การเชื่อมต่อแอดมินยังถูกใช้อยู่ กรุณาปิดหน้าต่างเดิมแล้วลองใหม่")
             elif kind == "ValueError":
-                self._put("error", "ไม่พบการตั้งค่า API ของ Telegram ในเครื่องนี้ หรือข้อมูลบัญชีที่บันทึกไว้ใช้ไม่ได้")
+                self._put("error", "ข้อมูลการเชื่อมต่อที่บันทึกไว้ใช้ไม่ได้ กดสแกน QR / เปลี่ยนบัญชีเพื่อเชื่อมต่อใหม่")
             else:
                 self._put("error", "เชื่อมต่อ Telegram ไม่สำเร็จ ตรวจเครือข่ายแล้วกดเชื่อมต่ออีกครั้ง")
         finally:
@@ -245,75 +238,51 @@ class AdminTelegram(tk.Toplevel):
                 if leased:
                     _failed_leases.append(lease)
                 self._put("error", "ปิดการเชื่อมต่อไม่สำเร็จ กรุณาปิดตัวแอดมินแล้วเปิดใหม่")
-            self._api_input = None
             self._put("done")
 
     async def _run(self):
-        from telethon import errors
         if self._stop.is_set():
             raise asyncio.CancelledError
-        entered = getattr(self, "_api_input", None)
-        if entered is not None:
-            # This form is shown only when app credentials are missing/rejected.
-            # Reauthenticate with the replacement app; keep the old protected
-            # session on disk until the new authorization actually succeeds.
-            api_id, api_hash = entered
-            session = ""
-        else:
-            saved = load_admin_session()
-            if saved:
-                api_id, api_hash, session = saved["TG_API_ID"], saved["TG_API_HASH"], saved["TG_SESSION"]
-                saved.clear()
-            else:
-                try:
-                    api_id, api_hash = read_api_app()
-                except (OSError, ValueError):
-                    self._put("api_required")
-                    return
-                session = ""  # Never import a legacy reader auth session.
+        if not getattr(self, "_force_new", False):
+            try:
+                broker_account = load_broker_account()
+            except (OSError, ValueError):
+                # A selected broker identity must not silently become an older
+                # local account when its protected file is unavailable.
+                return await AdminTelegram._run_broker(self)
+            if broker_account:
+                return await AdminTelegram._run_broker(self, broker_account)
+            try:
+                saved = load_admin_session()
+            except (OSError, ValueError):
+                saved = None
+            if saved and await AdminTelegram._run_local(self, saved):
+                return
+        await AdminTelegram._run_broker(self)
+
+    async def _run_local(self, saved):
+        """Read groups from an existing own local session; new auth is broker-only."""
+        api_id, api_hash, session = saved["TG_API_ID"], saved["TG_API_HASH"], saved["TG_SESSION"]
+        saved.clear()
         if self._stop.is_set():
             raise asyncio.CancelledError
-        # QR authorization needs updates from connect time. Calling the public
-        # set_receive_updates(True) before login would issue authenticated
-        # updates.GetState and fail with AuthKeyUnregisteredError.
-        client = _make_client(session, api_id, api_hash, receive_updates=True)
+        client = _make_client(session, api_id, api_hash, receive_updates=False)
         try:
             await asyncio.wait_for(client.connect(), 25)
             if not await asyncio.wait_for(client.is_user_authorized(), 15):
-                authorized = False
-                for attempt in range(8):
-                    if self._stop.is_set():
-                        raise asyncio.CancelledError
-                    qr = await asyncio.wait_for(client.qr_login(), 20)
-                    self._put("qr", qr.url)
-                    try:
-                        await qr.wait(timeout=65)
-                        authorized = True
-                        break
-                    except asyncio.TimeoutError:
-                        self._put("status", "QR หมดอายุ กำลังสร้าง QR ใหม่…")
-                    except errors.SessionPasswordNeededError:
-                        self._password_future = asyncio.get_running_loop().create_future()
-                        self._put("password")
-                        password = await self._password_future
-                        self._password_future = None
-                        if password is None:
-                            raise asyncio.CancelledError
-                        try:
-                            await asyncio.wait_for(client.sign_in(password=password), 30)
-                        finally:
-                            password = None
-                        authorized = True
-                        break
-                if not authorized:
-                    self._put("error", "หมดเวลารอสแกน QR กรุณากดเชื่อมต่อใหม่")
-                    return
-                save_admin_session(api_id, api_hash, client.session.save())
-            await client.set_receive_updates(False)
+                return False
             self._put("status", "เข้าสู่ระบบแล้ว กำลังอ่านรายชื่อกลุ่ม…")
             me = await asyncio.wait_for(client.get_me(), 15)
             dialogs = await asyncio.wait_for(client.get_dialogs(limit=MAX_DIALOGS + 1), 60)
+            if self._stop.is_set():
+                raise asyncio.CancelledError
             self._put("catalog", group_catalog(dialogs, me))
+            return True
+        except Exception as error:
+            if type(error).__name__ in {"AuthKeyUnregisteredError", "SessionRevokedError", "AuthKeyDuplicatedError",
+                                        "ApiIdInvalidError", "ApiIdPublishedFloodError"}:
+                return False
+            raise
         finally:
             try:
                 disconnect = asyncio.ensure_future(client.disconnect())
@@ -323,6 +292,88 @@ class AdminTelegram(tk.Toplevel):
                         task.exception()
             except (Exception, asyncio.CancelledError):
                 pass
+
+    async def _run_broker(self, saved=None):
+        broker = BrokerClient(saved["base_url"]) if saved else BrokerClient()
+        flow_id = flow_token = None
+        persisted = False
+        try:
+            if saved:
+                self._put("status", "กำลังอ่านรายชื่อกลุ่มล่าสุด…")
+                try:
+                    catalog = broker.groups(saved["account_id"], saved["account_token"])
+                    if self._stop.is_set():
+                        raise asyncio.CancelledError
+                    self._put("catalog", catalog)
+                    return
+                except BrokerError as error:
+                    if error.code not in {"invalid_token", "account_unavailable", "session_invalid"}:
+                        raise
+                    self._put("status", "การเชื่อมต่อหมดอายุ กำลังสร้าง QR ใหม่…")
+            if self._stop.is_set():
+                raise asyncio.CancelledError
+            flow = broker.create_flow()
+            flow_id, flow_token = flow["flow_id"], flow["flow_token"]
+            until = time.monotonic() + 600
+            last_qr = last_password = None
+            while time.monotonic() < until:
+                if self._stop.is_set():
+                    raise asyncio.CancelledError
+                result = broker.flow(flow_id, flow_token)
+                if self._stop.is_set():
+                    raise asyncio.CancelledError
+                state = result["state"]
+                if state == "qr" and result["qr_url"] != last_qr:
+                    last_qr = result["qr_url"]
+                    self._put("qr", last_qr)
+                elif state == "password":
+                    error = result.get("error") or {}
+                    attempt = (result.get("password_attempt", 0), error.get("code"))
+                    if attempt != last_password:
+                        last_password = attempt
+                        self._password_future = asyncio.get_running_loop().create_future()
+                        self._put("password", "รหัสผ่านไม่ถูกต้อง กรุณาลองอีกครั้ง" if error.get("code") == "invalid_password" else None)
+                        password = None
+                        try:
+                            password = await asyncio.wait_for(self._password_future, max(.1, until - time.monotonic()))
+                            if password is None or self._stop.is_set():
+                                raise asyncio.CancelledError
+                            broker.password(flow_id, flow_token, password)
+                        finally:
+                            password = None
+                            self._password_future = None
+                elif state == "complete":
+                    account_id, token = result.get("account_id"), result.get("account_token")
+                    if not valid_account_id(account_id) or not valid_token(token):
+                        raise BrokerError("invalid_response")
+                    catalog = clean_catalog(result.get("catalog"), account_id)
+                    try:
+                        save_broker_account(account_id, token)
+                    except (OSError, ValueError):
+                        try:
+                            broker.discard_new_account(token)
+                        except BrokerError:
+                            pass
+                        raise
+                    persisted = True
+                    broker.claim(account_id, token)
+                    if not self._stop.is_set():
+                        self._put("catalog", catalog)
+                    return
+                elif state in {"error", "cancelled"}:
+                    error = result.get("error") or {}
+                    raise BrokerError("cancelled" if state == "cancelled" else error.get("code"))
+                await asyncio.sleep(.75)
+            raise BrokerError("flow_expired")
+        finally:
+            # Only cancel the pending login, never an existing chosen account.
+            # Once DPAPI succeeds, retain the token even if claim/refresh times out.
+            if flow_id and not persisted:
+                try:
+                    broker.cancel(flow_id, flow_token)
+                except BrokerError:
+                    pass
+            broker.close()
 
     def _poll(self):
         if self._closed:
@@ -350,13 +401,8 @@ class AdminTelegram(tk.Toplevel):
                 except Exception:
                     self.status.set("ไม่สามารถแสดง QR ได้ กรุณาตรวจส่วนประกอบโปรแกรม")
                     self._cancel_worker()
-            elif kind == "api_required":
-                self.api_frame.pack(fill="x", padx=24, pady=(12, 0), before=self.qr_label)
-                self.qr_label.configure(image="", text="กรอก API แล้วกดเชื่อมต่อเพื่อแสดง QR", width=34, height=8)
-                self._photo = None
-                self.status.set(payload or "กรอกค่าจากบัญชี Telegram ของแอดมิน แล้วกดเชื่อมต่ออีกครั้ง")
             elif kind == "password":
-                password = simpledialog.askstring("Telegram ยืนยันสองขั้นตอน", "กรอกรหัสผ่าน Telegram สองขั้นตอน", show="*", parent=self)
+                password = simpledialog.askstring("Telegram ยืนยันสองขั้นตอน", payload or "กรอกรหัสผ่าน Telegram สองขั้นตอน", show="*", parent=self)
                 if self._closed:
                     return
                 loop = self._loop
@@ -372,9 +418,6 @@ class AdminTelegram(tk.Toplevel):
                 password = None
             elif kind == "catalog":
                 self._last_catalog = payload
-                self.api_id.set("")
-                self.api_hash.set("")
-                self.api_frame.pack_forget()
                 self.qr_label.configure(image="", text=f"เชื่อมต่อสำเร็จ\nพบ {len(payload['groups'])} กลุ่ม", width=34, height=16)
                 self._photo = None
                 note = " (แสดงเฉพาะ 1,000 รายการแรก)" if payload.get("truncated") else ""
@@ -387,6 +430,7 @@ class AdminTelegram(tk.Toplevel):
             elif kind == "done":
                 self._busy = False
                 self.connect_button.configure(state="normal")
+                self.account_button.configure(state="normal")
         if not self._closed:
             self.after(100, self._poll)
 
