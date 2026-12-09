@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Prepared person-specific group settings; no automatic source activation."""
+"""Person-specific group editor; activation always requires a server ACK."""
 import copy
 from datetime import datetime, timedelta, timezone
+import queue
+import threading
 import tkinter as tk
 from tkinter import ttk, messagebox
 
 from admin_groups_store import DEPARTMENTS
 from theme import C
+from person_source_api import PersonSourceError
 
 PURPOSES = {"attendance": "เช็คชื่อรอบ 1–3", "activity": "กิจกรรม / กลับที่นั่ง"}
 ALL_PURPOSES = ("attendance", "activity", "idle")
@@ -40,7 +43,7 @@ def remember_telegram_catalog(root, payload):
     accept_catalog(get_shared_store(root), payload)
 
 
-def open_manager(root, admin_name="", store=None, person=None, can_save=None):
+def open_manager(root, admin_name="", store=None, person=None, can_save=None, source_api=None):
     target = copy.deepcopy(person) if person else None
     if not isinstance(target, dict) or not target.get("name") or not target.get("identity"):
         raise ValueError("กรุณาเลือกพนักงานจากรายชื่อในห้องอีกครั้ง")
@@ -54,7 +57,7 @@ def open_manager(root, admin_name="", store=None, person=None, can_save=None):
         return old
     if store is None:
         store = get_shared_store(root)
-    window = DepartmentManager(root, store, admin_name, target, can_save)
+    window = DepartmentManager(root, store, admin_name, target, can_save, source_api)
     _windows[key] = window
     def forget(event):
         if event.widget is window and _windows.get(key) is window:
@@ -65,12 +68,26 @@ def open_manager(root, admin_name="", store=None, person=None, can_save=None):
 
 class DepartmentManager(tk.Toplevel):
     """All form changes and saves belong to exactly one selected person."""
-    def __init__(self, root, store, admin_name="", person=None, can_save=None):
+    def __init__(self, root, store, admin_name="", person=None, can_save=None, source_api=None):
         super().__init__(root)
         self.store = store
         self._target = copy.deepcopy(person)
         self._can_save = can_save
-        self.title("ตั้งค่ากลุ่มรายบุคคล · แบบร่าง")
+        self._source_api = source_api
+        self._runtime_loaded = False
+        self._runtime_binding = None
+        self._revision = None
+        self._inspection = None
+        self._candidate_rows = []
+        self._busy = False
+        self._generation = 0
+        self._results = queue.Queue()
+        self._closed = threading.Event()
+        self._edit_buttons = []
+        self.active_status = tk.StringVar(value="กำลังโหลดแหล่งข้อมูลที่ใช้งานจริง…")
+        self.candidate_choice = tk.StringVar()
+        self.candidate_detail = tk.StringVar()
+        self.title("ตั้งค่ากลุ่มรายบุคคล" + ("" if source_api else " · แบบร่าง"))
         self.configure(bg=C["bg"])
         self.geometry(f"{min(940, self.winfo_screenwidth()-50)}x{min(760, self.winfo_screenheight()-85)}+30+35")
         self.minsize(860, 600)
@@ -93,6 +110,10 @@ class DepartmentManager(tk.Toplevel):
         self._person_pane(body)
         self._select_person(self._target["name"])
         self.after(100, self.lift)
+        self.bind("<Destroy>", self._on_destroy, add="+")
+        if self._source_api:
+            self.after(50, self._load_active)
+            self.after(100, self._poll_results)
 
     def _styles(self):
         style = ttk.Style(self)
@@ -139,7 +160,8 @@ class DepartmentManager(tk.Toplevel):
                     font=SMALL, fg=C["muted"]).pack(anchor="w", pady=(4, 0))
         banner = tk.Frame(self, bg="#26321F", padx=22, pady=7)
         banner.pack(fill="x")
-        notice = "การตั้งค่าเตรียมไว้ ยังไม่เปลี่ยนแหล่งข้อมูลจริง • ONLINE ยังใช้ตัวอ่านเดิม"
+        notice = ("เลือกกลุ่มและยืนยันตัวตนเพื่อเปิดใช้เฉพาะพนักงานคนนี้ • พนักงานคนอื่นใช้แหล่งเดิม"
+                  if self._source_api else "การตั้งค่าเตรียมไว้ ยังไม่เปลี่ยนแหล่งข้อมูลจริง • ONLINE ยังใช้ตัวอ่านเดิม")
         self._label(banner, notice,
                     font=SMALL, fg="#D7EAB8").pack(anchor="w")
 
@@ -148,9 +170,16 @@ class DepartmentManager(tk.Toplevel):
         right.pack(side="left", fill="both", expand=True)
         save_row = tk.Frame(right, bg=C["bg"], pady=10)
         save_row.pack(side="bottom", fill="x")
-        self.save_button = self._button(save_row, "บันทึกเฉพาะคนนี้ (แบบร่าง)", self._save_person, primary=True)
+        save_text = "บันทึกและเปิดใช้งานเฉพาะคนนี้" if self._source_api else "บันทึกเฉพาะคนนี้ (แบบร่าง)"
+        self.save_button = self._button(save_row, save_text, self._save_person, primary=True)
         self.save_button.pack(side="right")
-        self._label(save_row, "ไม่เปลี่ยนคนอื่น", fg=C["muted"], font=SMALL).pack(side="left")
+        if self._source_api:
+            self.original_button = self._button(save_row, "กลับไปใช้แหล่งเดิม", self._return_original)
+            self.original_button.pack(side="left")
+            self.save_button.configure(state="disabled")
+            self.original_button.configure(state="disabled")
+        else:
+            self._label(save_row, "ไม่เปลี่ยนคนอื่น", fg=C["muted"], font=SMALL).pack(side="left")
         canvas = tk.Canvas(right, bg=C["bg"], bd=0, highlightthickness=0)
         scrollbar = ttk.Scrollbar(right, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=scrollbar.set)
@@ -167,13 +196,21 @@ class DepartmentManager(tk.Toplevel):
         self.person_title.pack(side="left")
         self._label(title_row, "ตั้งค่าเฉพาะคนนี้", font=SMALL, fg=C["muted"]).pack(side="right", padx=10)
         department_row = tk.Frame(form, bg=C["panel"], padx=14, pady=12)
-        department_row.pack(fill="x", pady=(0, 12))
+        if not self._source_api:
+            department_row.pack(fill="x", pady=(0, 12))
         self._label(department_row, "แผนกของคนนี้", font=SMALL).pack(side="left", padx=(0, 16))
         self.department_combo = ttk.Combobox(department_row, textvariable=self.department,
                                              values=DEPARTMENTS, state="readonly", font=FONT, width=23,
                                              style="PersonPreview.TCombobox")
         self.department_combo.pack(side="right", fill="x", expand=True)
         self.department_combo.bind("<<ComboboxSelected>>", self._department_changed)
+        if self._source_api:
+            status_row = tk.Frame(form, bg=C["panel"], padx=14, pady=10)
+            status_row.pack(fill="x", pady=(0, 12))
+            self.reload_button = self._button(status_row, "โหลดการตั้งค่าปัจจุบัน", self._load_active)
+            self.reload_button.pack(side="right")
+            self._label(status_row, textvariable=self.active_status, font=SMALL, fg=C["gold_light"],
+                        wraplength=460, justify="left").pack(side="left", fill="x", expand=True)
         self._label(form, "กลุ่มที่ใช้สำหรับพนักงานคนนี้", font=("Leelawadee UI", 12, "bold")).pack(anchor="w", pady=(0, 9))
         self.group_labels = {}
         for purpose, title in PURPOSES.items():
@@ -181,8 +218,11 @@ class DepartmentManager(tk.Toplevel):
             card.pack(fill="x", pady=(0, 8))
             actions = tk.Frame(card, bg=C["panel"])
             actions.pack(side="right", padx=(10, 0))
-            self._button(actions, "เลือกกลุ่ม", lambda p=purpose: self._choose_group(p)).pack()
-            self._button(actions, "ล้าง", lambda p=purpose: self._clear_group(p), font=SMALL, pady=2).pack(pady=(3, 0))
+            choose = self._button(actions, "เลือกกลุ่ม", lambda p=purpose: self._choose_group(p))
+            choose.pack()
+            clear = self._button(actions, "ล้าง", lambda p=purpose: self._clear_group(p), font=SMALL, pady=2)
+            clear.pack(pady=(3, 0))
+            self._edit_buttons.extend((choose, clear))
             text = tk.Frame(card, bg=C["panel"])
             text.pack(side="left", fill="both", expand=True)
             self._label(text, title, font=("Leelawadee UI", 11, "bold"), fg=C["gold_light"]).pack(anchor="w")
@@ -190,7 +230,19 @@ class DepartmentManager(tk.Toplevel):
             label.pack(anchor="w", pady=(4, 0))
             text.bind("<Configure>", lambda e, target=label: target.configure(wraplength=max(130, e.width-4)))
             self.group_labels[purpose] = label
-        self._label(form, "บันทึกกลุ่มเตรียมไว้สำหรับพนักงานคนนี้เท่านั้น\nสถานะ ผลเช็คชื่อ เวลา และการเตือนจริงยังใช้แหล่งข้อมูลเดิม",
+        if self._source_api:
+            self.verify_button = self._button(form, "ตรวจกลุ่มและค้นหาพนักงาน", self._verify_groups)
+            self.verify_button.pack(anchor="w", pady=(4, 10))
+            self._label(form, "เลือกตัวตน Telegram ของพนักงานคนนี้", font=SMALL).pack(anchor="w")
+            self.candidate_combo = ttk.Combobox(form, textvariable=self.candidate_choice, state="readonly",
+                                               font=SMALL, style="PersonPreview.TCombobox")
+            self.candidate_combo.pack(fill="x", pady=(5, 3))
+            self.candidate_combo.bind("<<ComboboxSelected>>", self._candidate_changed)
+            self._label(form, textvariable=self.candidate_detail, font=SMALL, fg=C["muted"],
+                        wraplength=710, justify="left").pack(anchor="w")
+        note = ("ตรวจด้วยบัญชี Telegram ที่ล็อกอินอยู่ แล้วเลือกตัวตนจากหลักฐานในกลุ่มก่อนบันทึก\nกลุ่มเช็คชื่อและกิจกรรมเลือกต่างหมวดได้ การตั้งค่านี้ใช้เฉพาะคนที่เลือก"
+                if self._source_api else "บันทึกกลุ่มเตรียมไว้สำหรับพนักงานคนนี้เท่านั้น\nสถานะ ผลเช็คชื่อ เวลา และการเตือนจริงยังใช้แหล่งข้อมูลเดิม")
+        self._label(form, note,
                     fg=C["muted"], font=SMALL, wraplength=570, justify="left").pack(anchor="w", pady=(7, 3))
         self._bind_scroll(form, canvas)
 
@@ -236,6 +288,8 @@ class DepartmentManager(tk.Toplevel):
         self.feedback.set(f"เปลี่ยนแผนกของ {self.selected_name} ในแบบร่าง · เลือกกลุ่มใหม่สำหรับคนนี้")
 
     def _changed(self):
+        self._generation += 1
+        self._clear_inspection()
         self._dirty.add(self.selected_name)
         self._capture_form()
 
@@ -246,12 +300,16 @@ class DepartmentManager(tk.Toplevel):
                             fg=C["text"] if group else C["muted"])
 
     def _clear_group(self, purpose):
+        if self._busy:
+            return
         self.groups[purpose] = None
         self._changed()
         self._refresh_groups()
         self.feedback.set(f"ล้างกลุ่ม{PURPOSES[purpose]}ของ {self.selected_name} ในแบบร่าง")
 
     def _save_person(self):
+        if self._source_api:
+            return self._activate_person()
         if self._target:
             try:
                 valid_target = callable(self._can_save) and bool(self._can_save())
@@ -274,6 +332,176 @@ class DepartmentManager(tk.Toplevel):
         self._capture_form()
         self._dirty.discard(self.selected_name)
         self.feedback.set(f"บันทึกเฉพาะ {self.selected_name} แล้ว (แบบร่าง) · พนักงานคนอื่นไม่เปลี่ยน")
+
+    def _on_destroy(self, event):
+        if event.widget is self:
+            self._closed.set()
+
+    def _target_current(self):
+        try:
+            return not self._closed.is_set() and callable(self._can_save) and bool(self._can_save())
+        except Exception:
+            return False
+
+    def _clear_inspection(self):
+        self._inspection = None
+        self._candidate_rows = []
+        if self._source_api:
+            self.candidate_choice.set("")
+            self.candidate_detail.set("")
+            self.candidate_combo.configure(values=())
+            self._refresh_controls()
+
+    def _refresh_controls(self):
+        if not self._source_api:
+            return
+        ready = self._runtime_loaded and not self._busy
+        self.reload_button.configure(state="disabled" if self._busy else "normal")
+        self.verify_button.configure(state="normal" if ready else "disabled")
+        self.original_button.configure(state="normal" if ready and self._runtime_binding else "disabled")
+        self.save_button.configure(state="normal" if ready and self._inspection and self._selected_candidate() else "disabled")
+        self.candidate_combo.configure(state="disabled" if self._busy else "readonly")
+        for button in self._edit_buttons:
+            button.configure(state="normal" if ready else "disabled")
+
+    def _start_operation(self, operation, success, message, may_change=False):
+        if self._busy:
+            return
+        if not self._target_current():
+            self.feedback.set(str(PersonSourceError("stale_target")))
+            return
+        self._busy = True
+        generation = self._generation
+        self.feedback.set(message)
+        self._refresh_controls()
+        # The worker never touches Tk. Only validated metadata enters the queue.
+        def work():
+            try:
+                result, error = operation(), None
+            except PersonSourceError as exc:
+                result, error = None, exc
+            except Exception:
+                result, error = None, PersonSourceError("unavailable")
+            if not self._closed.is_set():
+                self._results.put((generation, success, result, error, may_change))
+        threading.Thread(target=work, daemon=True, name="person-source-request").start()
+
+    def _poll_results(self):
+        if self._closed.is_set():
+            return
+        try:
+            while True:
+                generation, success, result, error, may_change = self._results.get_nowait()
+                self._busy = False
+                if not self._target_current():
+                    error = PersonSourceError("stale_target")
+                elif generation != self._generation:
+                    error = PersonSourceError("unverified")
+                if error:
+                    self._clear_inspection()
+                    if may_change or error.code in {"stale_target", "revision_conflict"}:
+                        self._runtime_loaded = False
+                        self.active_status.set("ยังไม่ยืนยันการตั้งค่าปัจจุบัน · กรุณาโหลดใหม่")
+                    self.feedback.set(str(error))
+                else:
+                    success(result)
+                self._refresh_controls()
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_results)
+
+    def _load_active(self):
+        if self._busy:
+            return
+        self._runtime_loaded = False
+        self._clear_inspection()
+        target = copy.deepcopy(self._target)
+        self._start_operation(lambda: self._source_api.get(target, self._target_current),
+                              self._accept_active, "กำลังโหลดแหล่งข้อมูลที่ใช้งานจริง…", may_change=True)
+
+    def _accept_active(self, response):
+        # This is called only after PersonSourceAPI validates the server ACK.
+        self._runtime_binding = copy.deepcopy(response["binding"])
+        self._revision = response["revision"]
+        self._runtime_loaded = True
+        self._generation += 1
+        self._clear_inspection()
+        if self._runtime_binding:
+            binding = self._runtime_binding
+            self.groups = {purpose: copy.deepcopy(binding["groups"].get(purpose)) for purpose in ALL_PURPOSES}
+            self.active_status.set(f"ใช้งานกลุ่มเฉพาะคนนี้แล้ว\n{binding['source_username']} · Telegram ID {binding['telegram_user_id']}")
+        else:
+            self.active_status.set("ใช้งานแหล่งข้อมูลเดิมของโปรแกรม")
+        self._refresh_groups()
+        self._dirty.discard(self.selected_name)
+        self.feedback.set(f"โหลดการตั้งค่าจริงของ {self.selected_name} แล้ว · เลือกกลุ่มเพื่อเปลี่ยนเฉพาะคนนี้ได้")
+
+    def _verify_groups(self):
+        if self._busy or not self._runtime_loaded:
+            return
+        target, groups = copy.deepcopy(self._target), copy.deepcopy(self.groups)
+        self._clear_inspection()
+        self._start_operation(lambda: self._source_api.inspect(target, groups, self._target_current),
+                              self._accept_inspection, "กำลังตรวจสิทธิ์เข้ากลุ่มและค้นหลักฐานของพนักงาน…")
+
+    def _accept_inspection(self, response):
+        self._inspection = copy.deepcopy(response)
+        self._candidate_rows = copy.deepcopy(response["candidates"])
+        # Selection is always explicit, including when the broker finds one UID.
+        self.candidate_combo.configure(values=tuple(
+            f"{row['username']}  ·  Telegram ID {row['user_id']}" for row in self._candidate_rows))
+        self.candidate_choice.set("")
+        if self._candidate_rows:
+            self.feedback.set(f"พบตัวตน {len(self._candidate_rows)} รายการ · เลือกตัวตนของ {self.selected_name} ก่อนบันทึก")
+        else:
+            self._inspection = None
+            self.feedback.set(str(PersonSourceError("evidence_missing")))
+
+    def _selected_candidate(self):
+        if not self._source_api:
+            return None
+        index = self.candidate_combo.current()
+        return self._candidate_rows[index] if 0 <= index < len(self._candidate_rows) else None
+
+    def _candidate_changed(self, _event=None):
+        selected = self._selected_candidate()
+        lines = []
+        for item in selected["evidence"] if selected else []:
+            when = datetime.fromisoformat(item["at"].replace("Z", "+00:00"))
+            when = when.astimezone(timezone(timedelta(hours=7))).strftime("%d/%m %H:%M:%S")
+            lines.append(f"{PURPOSES[item['purpose']]} · {when} · ข้อความ {item['message_id']}")
+        self.candidate_detail.set("\n".join(lines))
+        self._refresh_controls()
+
+    def _activate_person(self):
+        if self._busy or not self._runtime_loaded:
+            return
+        candidate = self._selected_candidate()
+        if not self._inspection or not candidate:
+            self.feedback.set(str(PersonSourceError("unverified")))
+            return
+        target, groups = copy.deepcopy(self._target), copy.deepcopy(self.groups)
+        inspection, user_id = copy.deepcopy(self._inspection), candidate["user_id"]
+        revision = self._revision
+        def accepted(response):
+            self._accept_active(response)
+            self.feedback.set(f"เปิดใช้งานกลุ่มที่เลือกให้ {self.selected_name} แล้ว · พนักงานคนอื่นไม่เปลี่ยน")
+        self._start_operation(lambda: self._source_api.apply(target, groups, inspection, user_id,
+                                                           revision, self._target_current), accepted,
+                              "กำลังเปิดใช้งานเฉพาะพนักงานคนนี้…", may_change=True)
+
+    def _return_original(self):
+        if self._busy or not self._runtime_loaded or not self._runtime_binding:
+            return
+        if not messagebox.askyesno("กลับไปใช้แหล่งเดิม",
+                                   f"ให้ {self.selected_name} กลับไปใช้แหล่งข้อมูลเดิมของโปรแกรมหรือไม่?", parent=self):
+            return
+        target, revision = copy.deepcopy(self._target), self._revision
+        def accepted(response):
+            self._accept_active(response)
+            self.feedback.set(f"{self.selected_name} กลับไปใช้แหล่งข้อมูลเดิมแล้ว")
+        self._start_operation(lambda: self._source_api.clear(target, revision, self._target_current), accepted,
+                              "กำลังเปลี่ยนกลับไปใช้แหล่งข้อมูลเดิม…", may_change=True)
 
     def _open_registry(self):
         try:
@@ -324,7 +552,9 @@ class DepartmentManager(tk.Toplevel):
                     callback()
 
     def _choose_group(self, purpose):
-        if self.department.get() not in DEPARTMENTS:
+        if self._busy or (self._source_api and not self._runtime_loaded):
+            return
+        if not self._source_api and self.department.get() not in DEPARTMENTS:
             self.feedback.set("เลือกแผนกของพนักงานคนนี้ก่อนเลือกกลุ่ม")
             return
         name = self.selected_name
@@ -338,7 +568,8 @@ class DepartmentManager(tk.Toplevel):
         pane = tk.Frame(dialog, bg=C["bg"], padx=20, pady=16)
         pane.pack(fill="both", expand=True)
         self._label(pane, f"{name}  /  {PURPOSES[purpose]}", font=("Leelawadee UI", 16, "bold"), fg=C["gold_light"]).pack(anchor="w")
-        source_label = self._label(pane, f"กลุ่มที่แอดมินเพิ่มไว้สำหรับ {department} · {PURPOSES[purpose]}", fg=C["muted"], font=SMALL,
+        scope = "ทุกหมวดที่แอดมินเพิ่มไว้" if self._source_api else department
+        source_label = self._label(pane, f"{scope} · {PURPOSES[purpose]}", fg=C["muted"], font=SMALL,
                                    wraplength=720, justify="left")
         source_label.pack(anchor="w", pady=(5, 8))
         self._button(pane, "จัดการบัญชีและกลุ่ม", self._open_registry).pack(anchor="e", pady=(0, 10))
@@ -354,8 +585,11 @@ class DepartmentManager(tk.Toplevel):
         accounts_combo = ttk.Combobox(search, textvariable=account, values=["ทุกบัญชี"], state="readonly", width=16,
                                        font=SMALL, style="PersonPreview.TCombobox")
         accounts_combo.pack(side="right", padx=(8, 0))
-        tree = ttk.Treeview(pane, columns=("title", "id", "account"), show="headings", selectmode="browse", style="PersonPreview.Treeview")
-        for column, title, width in (("title", "ชื่อกลุ่ม", 350), ("id", "รหัสกลุ่ม", 155), ("account", "บัญชี", 120)):
+        columns = (("title", "ชื่อกลุ่ม", 250), ("id", "รหัสกลุ่ม", 155),
+                   ("department", "หมวด", 130), ("account", "บัญชีที่เคยเพิ่ม", 130)) if self._source_api else (
+                       ("title", "ชื่อกลุ่ม", 350), ("id", "รหัสกลุ่ม", 155), ("account", "บัญชี", 120))
+        tree = ttk.Treeview(pane, columns=tuple(item[0] for item in columns), show="headings", selectmode="browse", style="PersonPreview.Treeview")
+        for column, title, width in columns:
             tree.heading(column, text=title, anchor="w")
             tree.column(column, width=width, minwidth=70)
         scroll = ttk.Scrollbar(pane, orient="vertical", command=tree.yview)
@@ -366,12 +600,12 @@ class DepartmentManager(tk.Toplevel):
         def render(*_args):
             if not dialog.winfo_exists():
                 return
-            catalog = self.store.registered_groups(department=department, purpose=purpose)
+            catalog = self.store.registered_groups(department=None if self._source_api else department, purpose=purpose)
             account_labels = ["ทุกบัญชี"] + list(dict.fromkeys(str(g.get("account_label", "บัญชีในเครื่อง")) for g in catalog))
             accounts_combo.configure(values=account_labels)
             if account.get() not in account_labels:
                 account.set("ทุกบัญชี")
-            source_label.configure(text=f"{department} · {PURPOSES[purpose]} · เพิ่มไว้แล้ว {len(catalog)} กลุ่ม"
+            source_label.configure(text=f"{scope} · {PURPOSES[purpose]} · เพิ่มไว้แล้ว {len(catalog)} กลุ่ม"
                                    if catalog else "ยังไม่มีกลุ่มสำหรับส่วนนี้ · ให้แอดมินเพิ่มในหน้าจัดการบัญชีและกลุ่มก่อน")
             tree.delete(*tree.get_children())
             rows.clear()
@@ -383,12 +617,16 @@ class DepartmentManager(tk.Toplevel):
                     continue
                 iid = f"group-{index}"
                 rows[iid] = group
-                tree.insert("", "end", iid=iid, values=(group.get("title", ""), group.get("id", ""), label))
+                values = (group.get("title", ""), group.get("id", ""))
+                if self._source_api:
+                    values += (group.get("department", ""),)
+                tree.insert("", "end", iid=iid, values=values + (label,))
         def choose():
             selection = tree.selection()
             if not selection:
                 return
-            if self.selected_name != name or self.department.get() != department:
+            if (self._busy or self.selected_name != name or self.department.get() != department
+                    or not self._target_current()):
                 messagebox.showinfo("เลือกพนักงานใหม่แล้ว", "กรุณาเปิดเลือกกลุ่มจากพนักงานที่ต้องการอีกครั้ง", parent=dialog)
                 dialog.destroy()
                 return
@@ -396,7 +634,8 @@ class DepartmentManager(tk.Toplevel):
             self.groups[purpose] = {key: str(group.get(key, "")) for key in ("id", "title", "account_id")}
             self._changed()
             self._refresh_groups()
-            self.feedback.set(f"เลือกกลุ่ม{PURPOSES[purpose]}ให้ {name} แล้ว · กดบันทึกเฉพาะคนนี้เพื่อเก็บแบบร่าง")
+            next_step = "กดตรวจกลุ่มและค้นหาพนักงานก่อนเปิดใช้งาน" if self._source_api else "กดบันทึกเฉพาะคนนี้เพื่อเก็บแบบร่าง"
+            self.feedback.set(f"เลือกกลุ่ม{PURPOSES[purpose]}ให้ {name} แล้ว · {next_step}")
             dialog.destroy()
         self._button(actions, f"ใช้กลุ่มนี้กับ {name}", choose, primary=True).pack(side="right")
         query.trace_add("write", render)

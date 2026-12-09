@@ -447,8 +447,10 @@ def open_member_groups(sid, expected=None):
                                parent=root)
         return
     try:
+        from person_source_api import PersonSourceAPI
+        source_api = PersonSourceAPI(lambda event, payload: sio.call(event, payload, timeout=110))
         return open_manager(root, admin_name=state.get("admin_name", ""), person=person,
-                            can_save=lambda target=person: target_is_current(state, target))
+                            can_save=lambda target=person: target_is_current(state, target), source_api=source_api)
     except (OSError, ValueError) as exc:
         messagebox.showerror("เปิดการตั้งค่ากลุ่มไม่สำเร็จ", str(exc), parent=root)
 
@@ -1430,7 +1432,8 @@ def _rounds_cell(info):
     if rounds[0] in ("offshift", "holiday", "dayoff"):
         return None, {"offshift": "ไม่ใช่กะนี้", "holiday": "วันหยุด",
                       "dayoff": "วันหยุด (ลา)"}[rounds[0]]
-    cur = status_info["round"]
+    cur = ((info.get("current_round") or 1) if info.get("status_source") == "admin_telegram"
+           else status_info["round"])
     times = info.get("times") or []
     at = times[cur - 1] if len(times) >= cur else ""
     return _dots_image(rounds), ("  " + at if at else "")
@@ -1459,6 +1462,8 @@ def _status_cells(name):
         return None, "—", "—", False, "—"
     if info.get("match") == "ambiguous":
         return None, "—", "❓ ชื่อซ้ำหลายคน", False, "—"
+    if info.get("status_source") == "admin_telegram" and info.get("match") == "source_unavailable":
+        return None, "—", "⏳ ยังอ่านกลุ่มที่ตั้งไว้ไม่ได้", False, "—"
     if info.get("match") != "ok":
         return None, "—", "❓ ไม่พบในระบบ", False, "—"
     img, txt = _rounds_cell(info)

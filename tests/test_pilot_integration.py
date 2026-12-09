@@ -383,6 +383,148 @@ class PilotIntegrationTests(unittest.TestCase):
         tree.selection_set.assert_not_called()
         self.ns["join_selected"].assert_not_called()
 
+    def bound_person(self, **extra):
+        return {**person(), "status_source": "admin_telegram", "source_revision": "revision-one",
+                "user_id": "7437856233", "activity_limit_seconds": 480,
+                "attendance_available": True, "attendance_cycle": "2026-12-05T13:00:00+00:00",
+                "current_round": 2, **extra}
+
+    def bound_alert(self, **extra):
+        return {**alert(), "alert_id": "revision-one:7437856233|2026-12-05|night|1|0",
+                "status_source": "admin_telegram", "source_revision": "revision-one",
+                "user_id": "7437856233", "attendance_cycle": "2026-12-05T13:00:00+00:00", **extra}
+
+    def test_explicit_binding_change_retires_only_automatic_state_even_when_feed_missing(self):
+        self.member(person("กลับที่นั่ง", -10))
+        self.checkin(alert())
+        self.member(person("กินข้าว", 10), 110)
+        self.ns["close_popup"] = Mock()  # Manual admin calls have a separate window.
+        self.member(self.bound_person(match="source_unavailable"), 120)
+        self.assertFalse(self.ns["pilot_activity"].view(120)["active"])
+        self.assertIsNone(self.ns["pilot_attendance"].alert)
+        self.assertIsNone(self.ns["checkin_state"]["alert"])
+        self.ns["close_popup"].assert_not_called()
+        self.assertEqual(self.ns["pilot_activity"].scope, ("admin_telegram", "revision-one", "7437856233"))
+
+    def test_attendance_only_binding_accepts_rounds_without_activity_and_exact_cycle_green_completes(self):
+        self.member(self.bound_person(activity="", since=""))
+        self.assertFalse(self.ns["pilot_activity"].view(100)["active"])
+        self.assertEqual(self.ns["pilot_state"]["last_status"], 100)
+        self.assertEqual(self.ns["status_info"]["round"], 2)  # Original room round is1.
+        self.checkin(self.bound_alert())
+        self.ns["show_checkin_popup"].assert_called_once()
+        self.member(self.bound_person(activity="", since="", rounds=["green", "gray", "gray"]), 110)
+        self.assertIsNone(self.ns["pilot_attendance"].monotonic_deadline)
+        self.assertIsNone(self.ns["checkin_state"]["alert"])
+
+    def test_previous_cycle_green_or_wrong_route_alert_cannot_complete_or_trigger_current_round(self):
+        self.member(self.bound_person(activity="", since=""))
+        self.checkin(self.bound_alert())
+        self.member(self.bound_person(activity="", since="", rounds=["green", "gray", "gray"],
+                                      attendance_cycle="2026-12-04T13:00:00+00:00"), 110)
+        self.assertIsNotNone(self.ns["pilot_attendance"].monotonic_deadline)
+        for packet in (alert(), self.bound_alert(source_revision="other"),
+                       self.bound_alert(user_id="7437856234")):
+            self.checkin(packet)
+        self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
+
+    def test_unavailable_same_binding_keeps_activity_clock_and_suppresses_attendance_freshness(self):
+        self.member(self.bound_person())
+        self.member(self.bound_person(match="source_unavailable"), 110)
+        self.assertTrue(self.ns["pilot_activity"].view(110)["active"])
+        self.assertEqual(self.ns["pilot_activity"].view(110)["remaining"], 465)
+        self.assertEqual(self.ns["pilot_state"]["last_status"], 0)
+        self.member(None, 120)
+        self.assertTrue(self.ns["pilot_activity"].view(120)["active"])
+
+    def test_bound_restore_keeps_eight_minute_limit_and_blocks_legacy_alert(self):
+        self.member(self.bound_person())
+        self.ns["pilot_state"]["name"] = None
+        self.ns["pilot_activity"] = ActivityClock()
+        self.ns["pilot_attendance"] = AttendanceGate()
+        self.time.value = 120
+        self.call("pilot_identity")
+        self.assertEqual(self.ns["pilot_activity"].view(120)["remaining"], 455)
+        self.checkin(alert())
+        self.ns["show_checkin_popup"].assert_not_called()
+
+    def test_explicit_clear_returns_to_original_without_reusing_bound_timer(self):
+        self.member(self.bound_person())
+        self.member({"match": "none", "status_source": "legacy_readonly", "source_revision": None}, 110)
+        self.assertFalse(self.ns["pilot_activity"].view(110)["active"])
+        self.member(person("ปวดน้อย", 20), 120)
+        self.assertEqual(self.ns["pilot_activity"].view(120)["remaining"], 355)
+
+    def load_lobby_helper(self):
+        tree = ast.parse(SOURCE.read_text(encoding="utf-8-sig"))
+        helper = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "pilot_lobby_poll")
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), str(SOURCE), "exec"), self.ns)
+        self.ns["threading"] = Mock()
+        self.ns["read_person"] = Mock()
+        self.ns["sio"] = Mock()
+        self.ns["pilot_state"].update(lobby_busy=False, lobby_poll=0)
+
+    def test_bound_lobby_reads_own_authenticated_status_and_return_stops_timer(self):
+        self.load_lobby_helper()
+        self.member(self.bound_person())
+        self.ns["state"]["room"] = None
+        self.ns["sio"].call.return_value = {"ok": True, "person": self.bound_person(
+            activity="กลับที่นั่ง", since=datetime.fromtimestamp(WALL + 20, timezone.utc).isoformat())}
+        self.time.value = 120
+        self.call("pilot_lobby_poll")
+        work = self.ns["threading"].Thread.call_args.kwargs["target"]
+        self.call("pilot_lobby_poll")
+        self.ns["threading"].Thread.assert_called_once()  # One in-flight request.
+        work()
+        self.ns["sio"].call.assert_called_once_with("own_source_status", {"name": "EMPLOYEE"}, timeout=10)
+        self.ns["read_person"].assert_not_called()
+        self.drain()
+        self.assertFalse(self.ns["pilot_activity"].view(120)["active"])
+        self.assertFalse(self.ns["pilot_state"]["lobby_busy"])
+
+    def test_bound_lobby_outage_preserves_known_clock_and_never_falls_back(self):
+        self.load_lobby_helper()
+        self.member(self.bound_person())
+        self.ns["state"]["room"] = None
+        self.ns["sio"].call.side_effect = TimeoutError()
+        self.call("pilot_lobby_poll")
+        self.ns["threading"].Thread.call_args.kwargs["target"]()
+        self.drain()
+        self.assertTrue(self.ns["pilot_activity"].view(100)["active"])
+        self.assertFalse(self.ns["pilot_state"]["lobby_busy"])
+        self.ns["read_person"].assert_not_called()
+
+    def test_late_original_lobby_response_cannot_overwrite_new_binding(self):
+        self.load_lobby_helper()
+        self.member(person())
+        self.ns["state"]["room"] = None
+        self.ns["read_person"].return_value = person("กลับที่นั่ง", 20)
+        self.call("pilot_lobby_poll")
+        old_work = self.ns["threading"].Thread.call_args.kwargs["target"]
+        self.call("pilot_member_status", self.bound_person(), 100)
+        self.time.value = 120
+        old_work()
+        self.drain()
+        self.assertEqual(self.ns["pilot_activity"].scope[0], "admin_telegram")
+        self.assertTrue(self.ns["pilot_activity"].view(120)["active"])
+
+    def test_every_employee_identify_and_join_path_advertises_person_source_support(self):
+        tree = ast.parse(SOURCE.read_text(encoding="utf-8-sig"))
+        messages = []
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "sio"
+                    and node.func.attr == "emit" and len(node.args) >= 2
+                    and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value in {"set_identity", "join_room_member"}):
+                self.assertIsInstance(node.args[1], ast.Dict)
+                fields = {key.value: value for key, value in zip(node.args[1].keys, node.args[1].values)
+                          if isinstance(key, ast.Constant)}
+                self.assertIs(fields["supports_person_sources"].value, True)
+                messages.append(node)
+        self.assertEqual(len(messages), 4)
+
 
 class SourceClockTests(unittest.TestCase):
     def test_auth_protected_health_date_calibrates_without_credentials(self):

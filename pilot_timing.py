@@ -1,4 +1,4 @@
-"""Local-only timers for the original-source pilot; no network or statistic writes.
+"""Local timers for one explicitly selected source; no statistic writes.
 
 An accepted source timestamp is anchored to monotonic time once. Missing data and
 disconnects never mean that a person returned. Only a newer explicit seat record
@@ -52,19 +52,58 @@ class ActivityClock:
         self.watermark = 0.0
         self.connected = True
         self.warned = set()
+        self.scope = None
 
     reset = clear
 
     def set_connected(self, connected):
         self.connected = bool(connected)
 
+    @staticmethod
+    def source_scope(info):
+        """Validate a server-selected source without guessing a route or identity."""
+        if (not isinstance(info, dict) or info.get("snapshot_mode") is True
+                or info.get("source_mode", "live") != "live"):
+            return None
+        source = info.get("status_source", "legacy_readonly")
+        revision = info.get("source_revision")
+        if source == "legacy_readonly":
+            return (source, None, None) if revision is None else None
+        if source != "admin_telegram":
+            return None
+        uid = info.get("user_id")
+        if (not isinstance(revision, str) or not revision or len(revision) > 256
+                or any(ord(char) < 32 for char in revision)
+                or not isinstance(uid, str) or not uid.isascii() or not uid.isdecimal()
+                or len(uid) > 20 or int(uid) <= 0):
+            return None
+        return source, revision, uid
+
+    def select_source(self, info):
+        """Only authoritative personal status may retire the previous route."""
+        scope = self.source_scope(info)
+        if scope is None or scope == self.scope:
+            return False
+        # An empty/missing legacy result cannot unbind a previously selected feed.
+        if (self.scope and self.scope[0] == "admin_telegram"
+                and "status_source" not in info):
+            return False
+        if (self.scope and self.scope[0] == scope[0] == "admin_telegram"
+                and self.scope[1] == scope[1] and self.scope[2] != scope[2]):
+            return False  # One immutable binding revision cannot change identity.
+        changed = self.scope is not None
+        connected = self.connected
+        self.clear()
+        self.scope, self.connected = scope, connected
+        return changed
+
     def accept(self, info, received_mono=None, wall_now=None):
         mono, wall = _times(received_mono, wall_now)
-        if (not isinstance(info, dict) or info.get("match") != "ok"
-                or info.get("snapshot_mode") is True
-                or info.get("source_mode") == "snapshot"
-                or info.get("status_source", "legacy_readonly") != "legacy_readonly"):
+        scope = self.source_scope(info)
+        if (scope is None or info.get("match") != "ok"
+                or (self.scope is not None and self.scope != scope)):
             return False
+        bound = scope[0] == "admin_telegram"
         name, act = info.get("username"), info.get("activity")
         stamp = source_timestamp(info.get("since"))
         if (not isinstance(name, str) or not name or len(name) > 512
@@ -74,7 +113,7 @@ class ActivityClock:
         # The original source can change letter case without changing the person.
         # Keep full-name equality, UID binding and event ordering; never match a
         # short name, another suffix, or a merely similar employee name here.
-        if self.username is not None and name.casefold() != self.username.casefold():
+        if not bound and self.username is not None and name.casefold() != self.username.casefold():
             return False
         uid = info.get("user_id")
         if uid is not None and (isinstance(uid, bool) or not isinstance(uid, (str, int))):
@@ -82,23 +121,32 @@ class ActivityClock:
         uid = None if uid is None else str(uid)
         if self.user_id is not None and uid != self.user_id:
             return False
+        quota = QUOTAS.get(act)
+        if bound and act != AT_SEAT:
+            quota = info.get("activity_limit_seconds")
+            if type(quota) is not int or not 1 <= quota <= 86400:
+                return False
         if stamp == self.watermark:
             # Duplicate active observations cannot reset the deadline. A different
             # status at the exact same timestamp is ambiguous, not proof of return.
             return bool(self.event and act == self.event["activity"]
-                        and info["since"] == self.event["since"])
+                        and info["since"] == self.event["since"]
+                        and quota == self.event["limit"])
+        self.scope = scope
         self.username, self.user_id = name, uid
         self.watermark = stamp
         if act == AT_SEAT:
             self.event = None
             self.warned.clear()
             return True
-        quota = QUOTAS[act]
         self.event = {"username": name, "user_id": uid, "activity": act,
+                      "status_source": scope[0], "source_revision": scope[1],
+                      "activity_limit_seconds": quota,
                       "since": info["since"], "started_at": stamp, "limit": quota,
                       "deadline": stamp + quota,
                       "monotonic_deadline": mono + stamp + quota - wall,
-                      "event_id": f"{name}|{act}|{stamp:.6f}"}
+                      "event_id": (f"{scope[1]}|{uid}|{act}|{stamp:.6f}" if bound
+                                   else f"{name}|{act}|{stamp:.6f}")}
         self.warned.clear()
         return True
 
@@ -132,13 +180,16 @@ class ActivityClock:
                 "monotonic_deadline": self.event["monotonic_deadline"] - DISPLAY_ADVANCE}
 
     def dump(self):
-        return {"schema": 1, "username": self.username, "user_id": self.user_id,
+        return {"schema": 2, "username": self.username, "user_id": self.user_id,
+                "scope": list(self.scope) if self.scope else None,
                 "watermark": self.watermark, "warned": sorted(self.warned),
                 "event": None if self.event is None else {
-                    key: self.event[key] for key in ("username", "user_id", "activity", "since")}}
+                    key: self.event[key] for key in ("username", "user_id", "activity", "since",
+                                                     "status_source", "source_revision",
+                                                     "activity_limit_seconds")}}
 
     def load(self, data, mono=None, wall=None):
-        if not isinstance(data, dict) or data.get("schema") != 1:
+        if not isinstance(data, dict) or data.get("schema") not in (1, 2):
             return False
         watermark = data.get("watermark")
         name, uid = data.get("username"), data.get("user_id")
@@ -149,14 +200,29 @@ class ActivityClock:
                 or any(value not in {"near", "overdue"} for value in data["warned"])):
             return False
         candidate = ActivityClock()
+        scope = data.get("scope")
+        if data["schema"] == 2 and scope is not None:
+            if not isinstance(scope, list) or len(scope) != 3:
+                return False
+            scope = tuple(scope)
+            if self.source_scope({"status_source": scope[0], "source_revision": scope[1],
+                                  "user_id": scope[2]}) != scope:
+                return False
+            candidate.scope = scope
+        elif data["schema"] == 1:
+            candidate.scope = ("legacy_readonly", None, None)
         info = data.get("event")
         if info is not None:
+            if data["schema"] == 2 and candidate.scope is None:
+                return False
             if not isinstance(info, dict) or not candidate.accept({**info, "match": "ok"}, mono, wall):
                 return False
             if candidate.watermark != watermark or candidate.username != name or candidate.user_id != uid:
                 return False
         else:
             candidate.username, candidate.user_id, candidate.watermark = name, uid, watermark
+            if candidate.scope and candidate.scope[0] == "admin_telegram" and uid not in (None, candidate.scope[2]):
+                return False
         candidate.warned = set(data["warned"])
         self.__dict__.update(candidate.__dict__)
         return True
@@ -166,7 +232,7 @@ def _alert_parts(identifier):
     if not isinstance(identifier, str) or len(identifier) > 1024:
         return None
     parts = identifier.rsplit("|", 4)
-    if len(parts) != 5 or not parts[0] or parts[2] not in {"day", "night"}:
+    if len(parts) != 5 or not parts[0] or parts[2] not in {"day", "middle", "night"}:
         return None
     try:
         date = datetime.strptime(parts[1], "%Y-%m-%d").date().toordinal()
@@ -175,7 +241,8 @@ def _alert_parts(identifier):
         return None
     if rnd not in {1, 2, 3} or generation < 0:
         return None
-    return parts[0], identifier.rsplit("|", 1)[0], (date, int(parts[2] == "night"), rnd), generation
+    shift_order = {"day": 0, "middle": 1, "night": 2}
+    return parts[0], identifier.rsplit("|", 1)[0], (date, shift_order[parts[2]], rnd), generation
 
 
 class AttendanceGate:

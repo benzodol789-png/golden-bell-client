@@ -622,7 +622,8 @@ def _announce_identity(*_args):
     try:
         who = name_entry.get().strip()
         if who and sio.connected:
-            sio.emit("set_identity", {"name": who, "version": updater.APP_VERSION})
+            sio.emit("set_identity", {"name": who, "version": updater.APP_VERSION,
+                                      "supports_person_sources": True})
     except Exception:
         pass
 
@@ -1108,12 +1109,22 @@ def pilot_identity():
         pilot_activity.load(stored.get("activity", {}), mono=mono, wall=pilot_clock.now(mono))
         pilot_attendance.load(stored.get("attendance", {}), mono=mono, wall=pilot_clock.now(mono),
                               clock_uncertainty=pilot_clock.uncertainty)
+        restored_alert = pilot_attendance.alert
+        if (restored_alert and pilot_activity.scope is not None
+                and pilot_activity.source_scope(restored_alert) != pilot_activity.scope):
+            pilot_attendance.reset()
 
 
 def pilot_confirm_checkin():
     info = pilot_state["info"]
     if info.get("match") != "ok" or time.monotonic() - pilot_state["last_status"] > 60:
         return
+    if info.get("status_source") == "admin_telegram":
+        pending = pilot_attendance.alert or {}
+        if (not info.get("attendance_cycle")
+                or pending.get("attendance_cycle") != info.get("attendance_cycle")
+                or pilot_activity.source_scope(pending) != pilot_activity.scope):
+            return
     for number, color in enumerate(info.get("rounds") or [], 1):
         if color == "green":
             pilot_attendance.complete(number)
@@ -1124,6 +1135,15 @@ def pilot_confirm_checkin():
 
 def pilot_member_status(info, received):
     pilot_identity()
+    if pilot_activity.select_source(info):
+        # This is an explicit server binding change, not a missing activity.
+        # Manual administrator calls use a separate popup and remain untouched.
+        pilot_attendance.reset()
+        close_break_popup()
+        close_checkin_popup(clear_alert=True)
+        break_state["acked"] = None
+        checkin_state.update(acked=None, cleared=None, seen={})
+        pilot_state.update(info={}, last_status=0.0)
     before = pilot_activity.view(received).get("event_id")
     pilot_activity.set_connected(state.get("connected", False))
     accepted = pilot_activity.accept(info, received_mono=received, wall_now=pilot_clock.now(received))
@@ -1135,20 +1155,33 @@ def pilot_member_status(info, received):
     if before != after.get("event_id"):
         close_break_popup()
         break_state["acked"] = None
-    if (isinstance(info, dict) and info.get("match") == "ok"
-            and isinstance(info.get("username"), str)
-            and isinstance(pilot_activity.username, str)
-            and info["username"].casefold() == pilot_activity.username.casefold()
-            and info.get("source_mode", "live") == "live"
-            and not info.get("snapshot_mode")
-            and info.get("status_source", "legacy_readonly") == "legacy_readonly"):
+    scope = pilot_activity.source_scope(info)
+    bound = bool(scope and scope[0] == "admin_telegram")
+    same_person = (bound and scope == pilot_activity.scope) or (
+        isinstance(info, dict) and isinstance(info.get("username"), str)
+        and isinstance(pilot_activity.username, str)
+        and info["username"].casefold() == pilot_activity.username.casefold())
+    if (isinstance(info, dict) and info.get("match") == "ok" and same_person
+            and scope is not None and scope == pilot_activity.scope
+            and (not bound or info.get("attendance_available") is True)):
         pilot_state.update(info=info, last_status=received)
         pilot_confirm_checkin()
+    elif bound and scope == pilot_activity.scope:
+        # Preserve the known activity deadline during a feed outage, but do not
+        # trigger attendance reminders from stale/unavailable attendance results.
+        pilot_state.update(info=info, last_status=0.0)
     pilot_save()
 
 
 def pilot_checkin_alert(data, received):
     pilot_identity()
+    scope = pilot_activity.source_scope(data)
+    if scope is None or (pilot_activity.scope is not None and scope != pilot_activity.scope):
+        return
+    if scope[0] == "admin_telegram" and (scope != pilot_activity.scope
+                                        or not isinstance(data.get("attendance_cycle"), str)
+                                        or not data["attendance_cycle"]):
+        return
     if pilot_activity.view(received)["active"]:
         # A delayed at-seat alert cannot override a newer confirmed activity.
         data = {**data, "away": True}
@@ -1178,20 +1211,35 @@ def pilot_tick():
 
 
 def pilot_lobby_poll():
-    # Room broadcasts stop in the lobby. Follow only the exact identity already
-    # confirmed by the original server; never guess a name or another source.
+    # Bound identities use the authenticated Bell selection even outside a room.
+    # Only unchanged original-source identities may use the original public feed.
     now = time.monotonic()
-    if (state.get("room") or not pilot_activity.username or pilot_state["lobby_busy"]
-            or now - pilot_state["lobby_poll"] < 5):
+    scope = pilot_activity.scope
+    bound = bool(scope and scope[0] == "admin_telegram")
+    if (state.get("room") or pilot_state["lobby_busy"]
+            or (bound and (not state.get("connected") or not pilot_state["name"]))
+            or (not bound and not pilot_activity.username)
+            or now - pilot_state["lobby_poll"] < (1 if bound else 5)):
         return
     name, username = pilot_state["name"], pilot_activity.username
     pilot_state.update(lobby_busy=True, lobby_poll=now)
     def work():
-        info = read_person(username)
+        try:
+            if bound:
+                response = sio.call("own_source_status", {"name": name}, timeout=10)
+                info = (response.get("person") if isinstance(response, dict)
+                        and response.get("ok") is True else None)
+            else:
+                info = read_person(username)
+        except Exception:
+            info = None
         received = time.monotonic()
         def apply_result():
             pilot_state["lobby_busy"] = False
-            if not state.get("room") and name == pilot_state["name"] and username == pilot_activity.username:
+            if (not state.get("room") and name == pilot_state["name"]
+                    and username == pilot_activity.username
+                    and pilot_activity.scope == scope
+                    and (not bound or state.get("connected"))):
                 pilot_member_status(info, received)
         try:
             root.after(0, apply_result)
@@ -1498,7 +1546,8 @@ room_tree.bind("<Double-1>", enter_room_on_double_click)
 
 def join_room(room, name):
     state["name"] = name
-    sio.emit("join_room_member", {"room": room, "name": name, "version": updater.APP_VERSION})
+    sio.emit("join_room_member", {"room": room, "name": name, "version": updater.APP_VERSION,
+                                  "supports_person_sources": True})
 
 
 # 🚪 เข้าห้องเดิมให้เอง — เปิดเครื่องแล้วโปรแกรมเปิดขึ้นมาเอง ก็พร้อมรับการเรียกเช็คชื่อทันทีโดยไม่ต้องกดอะไร
@@ -1632,7 +1681,8 @@ def _rounds_cell(info):
         return None, "—"
     if rounds[0] in ROUND_OFF_TEXT:  # ไม่ใช่กะนี้ / วันหยุด → เป็นข้อความไปเลย ไม่ต้องมีจุด
         return None, ROUND_OFF_TEXT[rounds[0]]
-    cur = status_info["round"]
+    cur = ((info.get("current_round") or 1) if info.get("status_source") == "admin_telegram"
+           else status_info["round"])
     times = info.get("times") or []
     at = times[cur - 1] if len(times) >= cur else ""
     return _dots_image(rounds), ("  " + at if at else "")
@@ -1646,6 +1696,9 @@ def _my_checkin_note(info, rounds, times, cur):
         return "⏳ กำลังโหลดสถานะเช็คชื่อ...", C["muted"]
     if info.get("match") == "ambiguous":
         return "❓ ชื่อนี้ตรงกับหลายคนในกลุ่ม — ใส่ชื่อให้ตรงกับในกลุ่มเช็คชื่อ", C["amber"]
+    if info.get("status_source") == "admin_telegram" and (
+            info.get("match") == "source_unavailable" or info.get("attendance_available") is False):
+        return "⏳ ยังอ่านผลจากกลุ่มเช็คชื่อที่แอดมินตั้งไว้ไม่ได้", C["amber"]
     if info.get("match") != "ok" or not rounds:
         return "❓ ยังหาชื่อคุณในกลุ่มเช็คชื่อไม่เจอ — ใส่ชื่อให้ตรงกับในกลุ่ม", C["amber"]
     if rounds[0] == "offshift":
@@ -1666,7 +1719,8 @@ def _my_checkin_note(info, rounds, times, cur):
 def render_my_checkin():
     """จุด 3 รอบของตัวเองตัวใหญ่ใต้ชื่อ + คำอธิบาย (วงทองล้อม = รอบตอนนี้)"""
     info = status_info["people"].get(state["name"]) or {}
-    cur = status_info.get("round") or 1
+    cur = ((info.get("current_round") or 1) if info.get("status_source") == "admin_telegram"
+           else status_info.get("round") or 1)
     rounds = list(info.get("rounds") or []) if info.get("match") == "ok" else []
     times = list(info.get("times") or [])
     my_dots.delete("all")
@@ -1737,7 +1791,10 @@ def on_members_status(data):
             return
         status_info["people"] = data.get("people") or {}
         pilot_member_status(status_info["people"].get(state.get("name")), received)
-        status_info["round"] = data.get("current_round") or 1
+        own = status_info["people"].get(state.get("name")) or {}
+        status_info["round"] = ((own.get("current_round") or 1)
+                                if own.get("status_source") == "admin_telegram"
+                                else data.get("current_round") or 1)
         member_tree.heading("#0", text=f"🔔 เช็คชื่อ (รอบ {status_info['round']})")
         cached = state.get("members_cache")
         if cached:
@@ -1921,14 +1978,16 @@ def connect():
     try:
         who = (state["name"] or name_entry.get() or "").strip()
         if who:
-            sio.emit("set_identity", {"name": who, "version": updater.APP_VERSION})
+            sio.emit("set_identity", {"name": who, "version": updater.APP_VERSION,
+                                      "supports_person_sources": True})
     except Exception:
         pass
     # ✅ เน็ตสะดุดแล้วต่อกลับมา — เข้าห้องเดิมคืนอัตโนมัติ (เซิร์ฟเวอร์ล้างสถานะตอนหลุด)
     if state["room"] and state["name"]:
         try:
             sio.emit("join_room_member", {"room": state["room"], "name": state["name"],
-                                          "version": updater.APP_VERSION})
+                                          "version": updater.APP_VERSION,
+                                          "supports_person_sources": True})
         except Exception:
             pass
 

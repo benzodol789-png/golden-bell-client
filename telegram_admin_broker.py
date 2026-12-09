@@ -19,6 +19,7 @@ class BrokerError(Exception):
             "invalid_token", "flow_not_found", "flow_expired", "invalid_state",
             "rate_limited", "flood_wait", "invalid_password", "telegram_unavailable",
             "cancelled", "invalid_response", "unavailable", "account_unavailable", "session_invalid",
+            "group_unavailable", "evidence_missing", "invalid_request", "service_busy",
         } else "unavailable"
         super().__init__(self.code)
 
@@ -93,7 +94,7 @@ class BrokerClient:
     def close(self):
         self.session.close()
 
-    def _request(self, method, path, token=None, body=None, catalog=False):
+    def _request(self, method, path, token=None, body=None, catalog=False, person=False):
         if token is not None and not valid_token(token):
             raise BrokerError("invalid_token")
         headers = {"Accept": "application/json", "Cache-Control": "no-store",
@@ -101,16 +102,18 @@ class BrokerClient:
         if token:
             headers["Authorization"] = "Bearer " + token
         started = time.monotonic()
+        read_timeout = 120 if person else (95 if catalog else 15)
+        total_timeout = 130 if person else (105 if catalog else 25)
         try:
             with self.session.request(method, self.base_url + path, json=body, headers=headers,
-                                      timeout=(5, 95 if catalog else 15), allow_redirects=False,
+                                      timeout=(5, read_timeout), allow_redirects=False,
                                       verify=True, stream=True) as response:
                 if response.url != self.base_url + path or 300 <= response.status_code < 400:
                     raise BrokerError("invalid_response")
                 data = bytearray()
                 for chunk in response.iter_content(8192):
                     data.extend(chunk)
-                    if len(data) > MAX_RESPONSE or time.monotonic() - started > (105 if catalog else 25):
+                    if len(data) > MAX_RESPONSE or time.monotonic() - started > total_timeout:
                         raise BrokerError("invalid_response")
                 value = json.loads(data.decode("utf-8"))
                 if not isinstance(value, dict):
@@ -162,6 +165,27 @@ class BrokerClient:
         result = self._request("POST", "/v1/account/claim", token=account_token, body={})
         if result.get("claimed") is not True or result.get("account_id") != account_id:
             raise BrokerError("invalid_response")
+
+    def inspect_person(self, account_token, employee_name, groups):
+        return self._request("POST", "/v1/account/inspect-person", token=account_token,
+                             body={"employee_name": employee_name, "groups": groups}, person=True)
+
+    def binding_grant(self, account_token, employee_name, groups, telegram_user_id):
+        result = self._request("POST", "/v1/account/binding-grants", token=account_token,
+                               body={"employee_name": employee_name, "groups": groups,
+                                     "telegram_user_id": telegram_user_id}, person=True)
+        if (not isinstance(result.get("grant_id"), str)
+                or re.fullmatch(r"[0-9a-f]{32}", result["grant_id"]) is None
+                or not isinstance(result.get("grant_token"), str)
+                or re.fullmatch(r"[A-Za-z0-9_-]{43}", result["grant_token"]) is None):
+            raise BrokerError("invalid_response")
+        try:
+            expires = datetime.fromisoformat(result["expires_at"].replace("Z", "+00:00"))
+            if expires.tzinfo is None or expires.utcoffset() is None:
+                raise ValueError
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise BrokerError("invalid_response") from None
+        return {key: result[key] for key in ("grant_id", "grant_token", "expires_at")}
 
     def discard_new_account(self, account_token):
         # Only used if a newly completed login cannot be stored locally.
