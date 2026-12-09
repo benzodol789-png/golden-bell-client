@@ -281,84 +281,169 @@ class Value:
 def editor():
     window = SimpleNamespace(_closed=threading.Event(), _can_save=lambda: True,
                              _source_api=Mock(), _runtime_loaded=True, _runtime_binding=None,
-                             _revision=None, _inspection=None, _resolved_person=None, _busy=False,
+                             _revision=None, _inspection=None, _resolved_person=None, _busy=False, _phase=None,
+                             _confirmed_purposes=set(), _explicit_edit=False, _auto_timer=None, _auto_waiting=False,
                              _generation=0, _results=queue.Queue(), _target=copy.deepcopy(TARGET),
                              selected_name=TARGET['name'], groups=copy.deepcopy(GROUPS),
-                             _dirty=set(), _edit_buttons=[], match_status=Value(),
+                             _dirty=set(), _edit_buttons=[Mock()], match_status=Value(), match_label=Mock(),
                              active_status=Value('original'), feedback=Value(),
-                             reload_button=Mock(), verify_button=Mock(), original_button=Mock(), save_button=Mock(),
-                             _refresh_groups=Mock(), after=Mock())
+                             reload_button=Mock(), original_button=Mock(), retry_button=Mock(),
+                             _refresh_groups=Mock(), _capture_form=Mock(), after=Mock(), after_cancel=Mock())
     for name in ('_target_current', '_clear_inspection', '_refresh_controls',
                  '_start_operation', '_poll_results', '_load_active', '_accept_active', '_verify_groups',
-                 '_accept_inspection', '_activate_person', '_return_original'):
+                 '_accept_inspection', '_activate_person', '_return_original', '_choices_ready', '_schedule_auto',
+                 '_auto_start', '_retry_auto', '_set_group', '_clear_group', '_changed', '_on_destroy'):
         setattr(window, name, MethodType(getattr(DepartmentManager, name), window))
+    window._source_api.get.return_value = {'binding': None, 'revision': None}
+    def inspect(target, groups, current):
+        result = inspection()
+        result['groups'] = copy.deepcopy(groups)
+        return result
+    def apply(target, groups, inspected, user_id, revision, current):
+        result = active()
+        result['binding']['groups'] = copy.deepcopy(groups)
+        return clean_bell_reply(result, target['name'])
+    window._source_api.inspect.side_effect = inspect
+    window._source_api.apply.side_effect = apply
+    window._source_api.clear.return_value = {'binding': None, 'revision': None}
     return window
 
 
 class PersonSourceEditorTests(unittest.TestCase):
+    @staticmethod
+    def settle(window):
+        while window._busy:
+            result = window._results.get(timeout=3)
+            window._results.put(result)
+            window._poll_results()
+
+    @staticmethod
+    def choose_pair(window):
+        window._set_group('attendance', GROUPS['attendance'])
+        window._set_group('activity', GROUPS['activity'])
+
     def test_get_on_open_does_not_apply_saved_draft_or_request_grant(self):
         window = editor()
         window._source_api.get.return_value = {'binding': None, 'revision': None}
         window._load_active()
-        result = window._results.get(timeout=3)
-        window._results.put(result)
-        window._poll_results()
+        self.settle(window)
         self.assertIsNone(window._runtime_binding)
         self.assertEqual(window.groups, GROUPS)
         window._source_api.apply.assert_not_called()
         window._source_api.inspect.assert_not_called()
+        self.assertFalse(window._choices_ready())
 
-    def test_unique_name_resolves_automatically_but_never_applies_without_save(self):
-        window, result = editor(), inspection()
-        window._accept_inspection(result)
-        self.assertEqual(window._resolved_person['user_id'], UID)
-        self.assertIn(result['candidates'][0]['username'], window.match_status.get())
+    def test_fresh_pair_automatically_inspects_resolves_applies_and_waits_for_ack(self):
+        window = editor()
+        self.choose_pair(window)
+        self.assertIsNotNone(window._auto_timer)
+        window._source_api.inspect.assert_not_called()
+        window._auto_start()
+        self.settle(window)
+        window._source_api.inspect.assert_called_once()
+        window._source_api.apply.assert_called_once()
+        self.assertEqual(window._source_api.apply.call_args.args[3], UID)
+        self.assertEqual(window._runtime_binding['telegram_user_id'], UID)
         self.assertNotIn(UID, window.match_status.get())
-        window.save_button.configure.assert_called_with(state='normal')
-        window._source_api.apply.assert_not_called()
+        self.assertFalse(window._explicit_edit)
 
-    def test_ambiguous_or_missing_name_clears_prior_match_and_disables_save(self):
+    def test_old_draft_second_group_is_not_silently_approved_by_first_selection(self):
+        window = editor()
+        window._set_group('attendance', GROUPS['attendance'])
+        window._auto_start()
+        self.assertIsNone(window._auto_timer)
+        window._source_api.inspect.assert_not_called()
+        window._source_api.apply.assert_not_called()
+        self.assertEqual(window._confirmed_purposes, {'attendance'})
+
+    def test_activity_only_requires_explicit_attendance_opt_out(self):
+        window = editor()
+        window._set_group('activity', GROUPS['activity'])
+        window._auto_start()
+        window._source_api.apply.assert_not_called()
+        window._clear_group('attendance')
+        window._auto_start()
+        self.settle(window)
+        self.assertIsNone(window._source_api.apply.call_args.args[1]['attendance'])
+        self.assertIsNone(window._runtime_binding['groups']['attendance'])
+
+    def test_existing_active_config_or_registry_refresh_never_reapplies_on_open(self):
+        window = editor()
+        window._accept_active(clean_bell_reply(active(), TARGET['name']))
+        window._auto_start()
+        window._source_api.inspect.assert_not_called()
+        window._source_api.apply.assert_not_called()
+        self.assertIsNone(window._auto_timer)
+
+    def test_ambiguous_or_missing_name_keeps_binding_and_exposes_manual_retry(self):
         for ambiguous in (False, True):
             window, result = editor(), inspection()
-            window._accept_inspection(result)
+            window._runtime_binding = active()['binding']
+            self.choose_pair(window)
             if ambiguous:
                 result['candidates'].append(dict(copy.deepcopy(result['candidates'][0]), user_id='222'))
             else:
                 result['candidates'][0]['username'] = 'TEST-BETA-SITE'
-            window._accept_inspection(result)
+            window._source_api.inspect.side_effect = None
+            window._source_api.inspect.return_value = result
+            window._auto_start()
+            self.settle(window)
             self.assertIsNone(window._resolved_person)
             self.assertIsNone(window._inspection)
-            window.save_button.configure.assert_called_with(state='disabled')
+            window.retry_button.configure.assert_called_with(state='normal')
             self.assertIn('หลายบัญชี' if ambiguous else 'ยังไม่พบชื่อ', window.match_status.get())
             window._activate_person()
             window._source_api.apply.assert_not_called()
+            self.assertEqual(window._runtime_binding, active()['binding'])
 
-    def test_save_sends_only_automatically_resolved_identity(self):
-        window, result = editor(), inspection()
-        result['candidates'].insert(0, dict(copy.deepcopy(result['candidates'][0]), user_id='222', username='TEST-BETA-SITE'))
-        window._accept_inspection(result)
-        window._source_api.apply.return_value = clean_bell_reply(active(), TARGET['name'])
-        window._activate_person()
-        completed = window._results.get(timeout=3)
-        window._results.put(completed)
-        window._poll_results()
-        self.assertEqual(window._source_api.apply.call_args.args[3], UID)
-        self.assertEqual(window._runtime_binding['telegram_user_id'], UID)
-
-    def test_new_verification_clears_old_match_before_network_starts(self):
+    def test_edit_during_inspection_discards_old_result_and_requeues_current_pair(self):
         window = editor()
-        window._accept_inspection(inspection())
-        window._source_api.inspect.return_value = inspection()
-        window._verify_groups()
-        self.assertIsNone(window._resolved_person)
-        self.assertIsNone(window._inspection)
-        window.save_button.configure.assert_called_with(state='disabled')
+        self.choose_pair(window)
+        old_generation = window._generation
+        window._busy, window._phase = True, 'inspect'
+        revised = dict(GROUPS['activity'], id='-1003333333333')
+        self.assertTrue(window._set_group('activity', revised))
+        window._results.put((old_generation, window._accept_inspection, inspection(), None, False, 'inspect'))
+        window._poll_results()
+        window._source_api.apply.assert_not_called()
+        window._auto_start()
+        self.settle(window)
+        self.assertEqual(window._source_api.apply.call_args.args[1]['activity'], revised)
+
+    def test_apply_freezes_group_edits_and_duplicate_triggers(self):
+        window = editor()
+        self.choose_pair(window)
+        window._busy, window._phase = True, 'apply'
+        prior = copy.deepcopy(window.groups)
+        self.assertFalse(window._set_group('activity', None))
+        window._retry_auto()
+        window._auto_start()
+        self.assertEqual(window.groups, prior)
+        window._source_api.apply.assert_not_called()
+
+    def test_clearing_both_sources_does_not_auto_clear_existing_binding(self):
+        window = editor()
+        window._accept_active(clean_bell_reply(active(), TARGET['name']))
+        window._clear_group('attendance')
+        window._clear_group('activity')
+        window._auto_start()
+        window._source_api.apply.assert_not_called()
+        window._source_api.clear.assert_not_called()
+        self.assertEqual(window._runtime_binding, active()['binding'])
+
+    def test_close_cancels_debounce_before_any_network(self):
+        window = editor()
+        self.choose_pair(window)
+        window._on_destroy(SimpleNamespace(widget=window))
+        window._auto_start()
+        window.after_cancel.assert_called()
+        window._source_api.inspect.assert_not_called()
 
     def test_failed_ack_clears_verified_identity_without_claiming_active(self):
         window = editor()
         window._inspection = inspection()
         callback = Mock()
-        window._results.put((0, callback, None, PersonSourceError('revision_conflict'), True))
+        window._results.put((0, callback, None, PersonSourceError('revision_conflict'), True, 'apply'))
         window._poll_results()
         callback.assert_not_called()
         self.assertIsNone(window._runtime_binding)
@@ -370,7 +455,7 @@ class PersonSourceEditorTests(unittest.TestCase):
         window = editor()
         window._runtime_binding = active()['binding']
         window._inspection = inspection()
-        window._results.put((0, Mock(), None, PersonSourceError('group_unavailable'), False))
+        window._results.put((0, Mock(), None, PersonSourceError('group_unavailable'), False, 'inspect'))
         window._poll_results()
         self.assertEqual(window._runtime_binding, active()['binding'])
         self.assertIsNone(window._inspection)
@@ -379,14 +464,14 @@ class PersonSourceEditorTests(unittest.TestCase):
         window = editor()
         window._can_save = lambda: False
         callback = Mock()
-        window._results.put((0, callback, clean_bell_reply(active(), TARGET['name']), None, True))
+        window._results.put((0, callback, clean_bell_reply(active(), TARGET['name']), None, True, 'apply'))
         window._poll_results()
         callback.assert_not_called()
         self.assertIsNone(window._runtime_binding)
 
     def test_verified_server_ack_updates_only_ui_metadata(self):
         window = editor()
-        window._results.put((0, window._accept_active, clean_bell_reply(active(), TARGET['name']), None, True))
+        window._results.put((0, window._accept_active, clean_bell_reply(active(), TARGET['name']), None, True, 'load'))
         window._poll_results()
         self.assertEqual(window._runtime_binding, active()['binding'])
         self.assertEqual(window._revision, 'rev-1')
