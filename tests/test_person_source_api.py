@@ -19,15 +19,15 @@ from telegram_admin_broker import BrokerClient, BrokerError
 ACCOUNT = 'broker-' + 'a' * 32
 TOKEN = 'b' * 43
 GRANT = 'c' * 43
-TARGET = {'name': 'FT-GOYA-TT-789BET', 'identity': 'sid-current', 'room': 'Fixture room'}
-GROUPS = {'attendance': {'id': '-1003671113977', 'title': 'OL temporary', 'account_id': 'account1'},
-          'activity': {'id': '-1004492610574', 'title': 'LKA', 'account_id': 'account2'}}
-UID = '7437856233'
+TARGET = {'name': 'TEST-ALPHA-SITE', 'identity': 'sid-current', 'room': 'Fixture room'}
+GROUPS = {'attendance': {'id': '-1001111111111', 'title': 'OL temporary', 'account_id': 'account1'},
+          'activity': {'id': '-1002222222222', 'title': 'LKA', 'account_id': 'account2'}}
+UID = '1234567890'
 
 
 def inspection():
     return {'groups': {key: {field: value[field] for field in ('id', 'title')} for key, value in GROUPS.items()},
-            'candidates': [{'user_id': UID, 'username': 'FT-GOYA-TT-789BET (08.00-20.00)',
+            'candidates': [{'user_id': UID, 'username': 'TEST-ALPHA-SITE (08.00-20.00)',
                             'evidence': [{'purpose': 'activity', 'chat_id': GROUPS['activity']['id'],
                                           'message_id': 12, 'at': '2026-12-09T04:08:48+00:00'}]}]}
 
@@ -35,7 +35,7 @@ def inspection():
 def active():
     return {'ok': True, 'revision': 'rev-1', 'binding': {
         'key': 'ft-goya-tt-789bet', 'name': TARGET['name'], 'revision': 'rev-1',
-        'telegram_user_id': UID, 'source_username': 'FT-GOYA-TT-789BET (08.00-20.00)',
+        'telegram_user_id': UID, 'source_username': 'TEST-ALPHA-SITE (08.00-20.00)',
         'groups': inspection()['groups']}}
 
 
@@ -345,8 +345,8 @@ class AdminSourceRoundTests(unittest.TestCase):
         self.assertEqual(self.scope['_rounds_cell'](info)[1], '  18:00')
 
     def test_unavailable_bound_source_is_not_reported_as_unknown_employee(self):
-        self.state['people']['GOYA'] = {'status_source': 'admin_telegram', 'match': 'source_unavailable'}
-        result = self.scope['_status_cells']('GOYA')
+        self.state['people']['ALPHA'] = {'status_source': 'admin_telegram', 'match': 'source_unavailable'}
+        result = self.scope['_status_cells']('ALPHA')
         self.assertIn('อ่านกลุ่ม', result[2])
         self.assertNotIn('ไม่พบในระบบ', result[2])
 

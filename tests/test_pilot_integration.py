@@ -385,14 +385,14 @@ class PilotIntegrationTests(unittest.TestCase):
 
     def bound_person(self, **extra):
         return {**person(), "status_source": "admin_telegram", "source_revision": "revision-one",
-                "user_id": "7437856233", "activity_limit_seconds": 480,
+                "user_id": "1234567890", "activity_limit_seconds": 480,
                 "attendance_available": True, "attendance_cycle": "2026-12-05T13:00:00+00:00",
                 "current_round": 2, **extra}
 
     def bound_alert(self, **extra):
-        return {**alert(), "alert_id": "revision-one:7437856233|2026-12-05|night|1|0",
+        return {**alert(), "alert_id": "revision-one:1234567890|2026-12-05|night|1|0",
                 "status_source": "admin_telegram", "source_revision": "revision-one",
-                "user_id": "7437856233", "attendance_cycle": "2026-12-05T13:00:00+00:00", **extra}
+                "user_id": "1234567890", "attendance_cycle": "2026-12-05T13:00:00+00:00", **extra}
 
     def test_explicit_binding_change_retires_only_automatic_state_even_when_feed_missing(self):
         self.member(person("กลับที่นั่ง", -10))
@@ -404,7 +404,7 @@ class PilotIntegrationTests(unittest.TestCase):
         self.assertIsNone(self.ns["pilot_attendance"].alert)
         self.assertIsNone(self.ns["checkin_state"]["alert"])
         self.ns["close_popup"].assert_not_called()
-        self.assertEqual(self.ns["pilot_activity"].scope, ("admin_telegram", "revision-one", "7437856233"))
+        self.assertEqual(self.ns["pilot_activity"].scope, ("admin_telegram", "revision-one", "1234567890"))
 
     def test_attendance_only_binding_accepts_rounds_without_activity_and_exact_cycle_green_completes(self):
         self.member(self.bound_person(activity="", since=""))

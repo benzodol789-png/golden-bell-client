@@ -11,8 +11,8 @@ WALL = datetime(2026, 12, 9, 4, tzinfo=timezone.utc).timestamp()
 
 def bound(activity="ปวดน้อย", stamp=WALL, **extra):
     return {"match": "ok", "status_source": "admin_telegram", "source_mode": "live",
-            "source_revision": "binding-one", "user_id": "7437856233",
-            "username": "FT-GOYA-TT-789BET", "activity": activity,
+            "source_revision": "binding-one", "user_id": "1234567890",
+            "username": "TEST-ALPHA-SITE", "activity": activity,
             "since": datetime.fromtimestamp(stamp, timezone.utc).isoformat(),
             "activity_limit_seconds": 480, **extra}
 
@@ -57,7 +57,7 @@ class BoundActivityTests(unittest.TestCase):
             self.assertFalse(clock.accept(packet, 102, WALL + 2))
             self.assertTrue(clock.view(102)["active"])
         self.assertTrue(clock.accept(bound("กลับที่นั่ง", WALL + 2,
-                                           username="FT-GOYA-TT-789BET 08.00-20.00"), 102, WALL + 2))
+                                           username="TEST-ALPHA-SITE 08.00-20.00"), 102, WALL + 2))
         self.assertFalse(clock.view(102)["active"])
 
     def test_revision_changes_only_through_explicit_status_selection(self):
@@ -68,7 +68,7 @@ class BoundActivityTests(unittest.TestCase):
         self.assertTrue(clock.view(110)["active"])
         self.assertTrue(clock.select_source(bound(match="source_unavailable", source_revision="binding-two")))
         self.assertFalse(clock.view(110)["active"])
-        self.assertEqual(clock.scope, ("admin_telegram", "binding-two", "7437856233"))
+        self.assertEqual(clock.scope, ("admin_telegram", "binding-two", "1234567890"))
         self.assertTrue(clock.select_source({"match": "none", "status_source": "legacy_readonly",
                                              "source_revision": None}))
         self.assertEqual(clock.scope, ("legacy_readonly", None, None))
@@ -106,7 +106,7 @@ class BoundActivityTests(unittest.TestCase):
 
     def test_middle_shift_return_keeps_600_seconds_and_420_second_reminder(self):
         gate = AttendanceGate()
-        packet = {"alert_id": "binding-one:7437856233|2026-12-09|middle|2|1", "round": 2,
+        packet = {"alert_id": "binding-one:1234567890|2026-12-09|middle|2|1", "round": 2,
                   "timeout": 600, "deadline": WALL + 600, "away": False,
                   "waiting_for_return": False}
         self.assertIsNone(gate.accept(packet, 100, WALL))
