@@ -6,9 +6,11 @@ to read it: the broker rechecks selected groups under the signed-in account.
 from datetime import datetime
 import re
 import threading
+import time
 
 from telegram_admin_broker import BrokerClient, BrokerError, valid_account_id, valid_token
 from telegram_admin_broker_credentials import load_broker_account
+from person_name_match import NameMatchError, resolve_person
 
 PURPOSES = ('attendance', 'activity')
 _bell_lock = threading.Lock()
@@ -23,7 +25,9 @@ MESSAGES = {
     'service_busy': 'ระบบกำลังตรวจข้อมูลรายการอื่น กรุณารอสักครู่แล้วลองใหม่',
     'client_update_required': 'กรุณาอัปเดตโปรแกรมพนักงานคนนี้เป็นรุ่นใหม่ก่อนเปิดใช้กลุ่มที่เลือก',
     'revision_conflict': 'การตั้งค่าถูกเปลี่ยนจากอีกหน้าต่างแล้ว กรุณาโหลดการตั้งค่าปัจจุบันใหม่',
-    'unverified': 'กรุณาตรวจกลุ่มและเลือกตัวตน Telegram ก่อนเปิดใช้งาน',
+    'unverified': 'กรุณาตรวจกลุ่มและค้นหาพนักงานก่อนเปิดใช้งาน',
+    'person_not_found': 'ยังไม่พบชื่อพนักงานคนนี้ในกลุ่มที่เลือก กรุณาตรวจชื่อและกลุ่ม แล้วค้นหาอีกครั้ง',
+    'person_ambiguous': 'พบชื่อพนักงานตรงกันหลายบัญชี กรุณาใช้ชื่อเต็มให้ตรงกับในกลุ่ม แล้วค้นหาอีกครั้ง',
     'invalid_request': 'ข้อมูลกลุ่มหรือตัวตนไม่ครบ กรุณาเลือกใหม่',
     'invalid_response': 'ข้อมูลตอบกลับไม่ครบ ยังไม่ยืนยันการเปลี่ยนแหล่งข้อมูล กรุณาโหลดใหม่',
     'unavailable': 'เชื่อมต่อไม่สำเร็จ ยังไม่ยืนยันการเปลี่ยนแหล่งข้อมูล กรุณาโหลดใหม่',
@@ -34,6 +38,13 @@ class PersonSourceError(Exception):
     def __init__(self, code='unavailable'):
         self.code = code if code in MESSAGES else 'unavailable'
         super().__init__(MESSAGES[self.code])
+
+
+def resolved_person(name, inspection):
+    try:
+        return resolve_person(name, inspection.get('candidates') if isinstance(inspection, dict) else None)
+    except NameMatchError as error:
+        raise PersonSourceError(error.code) from None
 
 
 def _text(value, maximum=256):
@@ -209,13 +220,32 @@ class PersonSourceAPI:
         expected_revision = self._revision(expected_revision)
         selected = group_ids(groups)
         if (not isinstance(inspection, dict) or group_ids(inspection.get('groups')) != selected
-                or not _uid(user_id) or user_id not in {item.get('user_id') for item in inspection.get('candidates', [])}):
+                or not _uid(user_id)):
+            raise PersonSourceError('unverified')
+        candidate = resolved_person(payload['name'], inspection)
+        if candidate['user_id'] != user_id:
             raise PersonSourceError('unverified')
         account = self._account()
         if account['account_id'] != inspection.get('account_id'):
             raise PersonSourceError('login_required')
         broker = self.broker_factory()
         try:
+            # Names can change, or a second matching UID can appear while the
+            # admin reviews the form. Re-read before creating the scoped grant.
+            try:
+                response = broker.inspect_person(account['account_token'], payload['name'], selected)
+            except BrokerError as error:
+                if error.code != 'rate_limited':
+                    raise
+                # Verify followed immediately by Save can hit the broker's
+                # two-second read limit. Retry this read once, off the UI thread.
+                time.sleep(2.1)
+                self._guard(target, current)
+                response = broker.inspect_person(account['account_token'], payload['name'], selected)
+            self._guard(target, current)
+            fresh = clean_inspection(response, selected, account['account_id'])
+            if resolved_person(payload['name'], fresh)['user_id'] != user_id:
+                raise PersonSourceError('unverified')
             grant = broker.binding_grant(account['account_token'], payload['name'], selected, user_id)
             self._guard(target, current)
             payload.update(grant_id=grant['grant_id'], grant_token=grant['grant_token'], expected_revision=expected_revision)

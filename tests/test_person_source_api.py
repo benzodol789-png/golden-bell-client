@@ -34,7 +34,7 @@ def inspection():
 
 def active():
     return {'ok': True, 'revision': 'rev-1', 'binding': {
-        'key': 'ft-goya-tt-789bet', 'name': TARGET['name'], 'revision': 'rev-1',
+        'key': 'test-alpha-site', 'name': TARGET['name'], 'revision': 'rev-1',
         'telegram_user_id': UID, 'source_username': 'TEST-ALPHA-SITE (08.00-20.00)',
         'groups': inspection()['groups']}}
 
@@ -65,7 +65,8 @@ class PersonSourceTests(unittest.TestCase):
         self.assertEqual(checked['account_id'], ACCOUNT)
         self.assertTrue(all(group['account_id'] == ACCOUNT for group in checked['groups'].values()))
         self.assertEqual(self.apply(checked), clean_bell_reply(active(), TARGET['name']))
-        self.broker.inspect_person.assert_called_once_with(TOKEN, TARGET['name'], group_ids(GROUPS))
+        self.assertEqual(self.broker.inspect_person.call_count, 2)
+        self.broker.inspect_person.assert_called_with(TOKEN, TARGET['name'], group_ids(GROUPS))
         self.broker.binding_grant.assert_called_once_with(TOKEN, TARGET['name'], group_ids(GROUPS), UID)
         event, sent = self.calls[0]
         self.assertEqual(event, 'person_source_apply')
@@ -111,6 +112,66 @@ class PersonSourceTests(unittest.TestCase):
         self.broker.binding_grant.assert_not_called()
         self.assertEqual(self.calls, [])
 
+    def test_apply_cannot_pick_another_verified_candidate_with_a_different_name(self):
+        checked = self.verified()
+        checked['candidates'].append(dict(copy.deepcopy(checked['candidates'][0]), user_id='222', username='TEST-BETA-SITE'))
+        with self.assertRaises(PersonSourceError) as error:
+            self.apply(checked, '222')
+        self.assertEqual(error.exception.code, 'unverified')
+        self.broker.binding_grant.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_apply_recomputes_identity_if_candidate_list_changes_after_inspection(self):
+        checked = self.verified()
+        checked['candidates'][0]['user_id'] = '222'
+        with self.assertRaises(PersonSourceError):
+            self.apply(checked)
+        self.broker.binding_grant.assert_not_called()
+
+    def test_apply_rejects_ambiguous_or_missing_name_before_requesting_grant(self):
+        for ambiguous in (False, True):
+            checked = self.verified()
+            if ambiguous:
+                checked['candidates'].append(dict(copy.deepcopy(checked['candidates'][0]), user_id='222'))
+            else:
+                checked['candidates'][0]['username'] = 'TEST-BETA-SITE'
+            with self.subTest(ambiguous=ambiguous), self.assertRaises(PersonSourceError) as error:
+                self.apply(checked)
+            self.assertEqual(error.exception.code, 'person_ambiguous' if ambiguous else 'person_not_found')
+        self.broker.binding_grant.assert_not_called()
+
+    def test_second_matching_uid_appearing_after_verify_stops_save_before_grant(self):
+        checked = self.verified()
+        fresh = inspection()
+        fresh['candidates'].append(dict(copy.deepcopy(fresh['candidates'][0]), user_id='222'))
+        self.broker.inspect_person.return_value = fresh
+        with self.assertRaises(PersonSourceError) as error:
+            self.apply(checked)
+        self.assertEqual(error.exception.code, 'person_ambiguous')
+        self.broker.binding_grant.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_fresh_unique_identity_cannot_replace_the_uid_shown_after_verify(self):
+        checked = self.verified()
+        fresh = inspection()
+        fresh['candidates'][0]['user_id'] = '222'
+        self.broker.inspect_person.return_value = fresh
+        with self.assertRaises(PersonSourceError) as error:
+            self.apply(checked)
+        self.assertEqual(error.exception.code, 'unverified')
+        self.broker.binding_grant.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_immediate_save_read_limit_retries_read_once_without_retrying_mutation(self):
+        checked = self.verified()
+        self.broker.inspect_person.side_effect = [BrokerError('rate_limited'), inspection()]
+        with patch('person_source_api.time.sleep') as sleep:
+            result = self.apply(checked)
+        sleep.assert_called_once_with(2.1)
+        self.assertEqual(result['binding']['telegram_user_id'], UID)
+        self.broker.binding_grant.assert_called_once()
+        self.assertEqual(len(self.calls), 1)
+
     def test_stale_sid_prevents_read_inspect_and_apply_requests(self):
         checked = self.verified()
         self.current.return_value = False
@@ -123,15 +184,25 @@ class PersonSourceTests(unittest.TestCase):
 
     def test_disconnect_during_grant_does_not_send_mutation(self):
         checked = self.verified()
+        current = Mock(side_effect=[True, True, False])
+        with self.assertRaises(PersonSourceError) as error:
+            self.apply(checked, current=current)
+        self.assertEqual(error.exception.code, 'stale_target')
+        self.broker.binding_grant.assert_called_once()
+        self.assertEqual(self.calls, [])
+
+    def test_disconnect_during_fresh_inspect_prevents_grant(self):
+        checked = self.verified()
         current = Mock(side_effect=[True, False])
         with self.assertRaises(PersonSourceError) as error:
             self.apply(checked, current=current)
         self.assertEqual(error.exception.code, 'stale_target')
+        self.broker.binding_grant.assert_not_called()
         self.assertEqual(self.calls, [])
 
     def test_disconnect_during_ack_does_not_claim_success(self):
         checked = self.verified()
-        current = Mock(side_effect=[True, True, False])
+        current = Mock(side_effect=[True, True, True, False])
         with self.assertRaises(PersonSourceError) as error:
             self.apply(checked, current=current)
         self.assertEqual(error.exception.code, 'stale_target')
@@ -210,15 +281,14 @@ class Value:
 def editor():
     window = SimpleNamespace(_closed=threading.Event(), _can_save=lambda: True,
                              _source_api=Mock(), _runtime_loaded=True, _runtime_binding=None,
-                             _revision=None, _inspection=None, _candidate_rows=[], _busy=False,
+                             _revision=None, _inspection=None, _resolved_person=None, _busy=False,
                              _generation=0, _results=queue.Queue(), _target=copy.deepcopy(TARGET),
                              selected_name=TARGET['name'], groups=copy.deepcopy(GROUPS),
-                             _dirty=set(), _edit_buttons=[], candidate_choice=Value(), candidate_detail=Value(),
-                             active_status=Value('original'), feedback=Value(), candidate_combo=Mock(),
+                             _dirty=set(), _edit_buttons=[], match_status=Value(),
+                             active_status=Value('original'), feedback=Value(),
                              reload_button=Mock(), verify_button=Mock(), original_button=Mock(), save_button=Mock(),
                              _refresh_groups=Mock(), after=Mock())
-    window.candidate_combo.current.return_value = -1
-    for name in ('_target_current', '_clear_inspection', '_refresh_controls', '_selected_candidate',
+    for name in ('_target_current', '_clear_inspection', '_refresh_controls',
                  '_start_operation', '_poll_results', '_load_active', '_accept_active', '_verify_groups',
                  '_accept_inspection', '_activate_person', '_return_original'):
         setattr(window, name, MethodType(getattr(DepartmentManager, name), window))
@@ -238,16 +308,51 @@ class PersonSourceEditorTests(unittest.TestCase):
         window._source_api.apply.assert_not_called()
         window._source_api.inspect.assert_not_called()
 
-    def test_one_or_ambiguous_candidates_require_manual_choice(self):
-        for multiple in (False, True):
+    def test_unique_name_resolves_automatically_but_never_applies_without_save(self):
+        window, result = editor(), inspection()
+        window._accept_inspection(result)
+        self.assertEqual(window._resolved_person['user_id'], UID)
+        self.assertIn(result['candidates'][0]['username'], window.match_status.get())
+        self.assertNotIn(UID, window.match_status.get())
+        window.save_button.configure.assert_called_with(state='normal')
+        window._source_api.apply.assert_not_called()
+
+    def test_ambiguous_or_missing_name_clears_prior_match_and_disables_save(self):
+        for ambiguous in (False, True):
             window, result = editor(), inspection()
-            if multiple:
-                result['candidates'].append(dict(copy.deepcopy(result['candidates'][0]), user_id='7437856234'))
             window._accept_inspection(result)
-            self.assertEqual(window.candidate_choice.get(), '')
-            self.assertIsNone(window._selected_candidate())
+            if ambiguous:
+                result['candidates'].append(dict(copy.deepcopy(result['candidates'][0]), user_id='222'))
+            else:
+                result['candidates'][0]['username'] = 'TEST-BETA-SITE'
+            window._accept_inspection(result)
+            self.assertIsNone(window._resolved_person)
+            self.assertIsNone(window._inspection)
+            window.save_button.configure.assert_called_with(state='disabled')
+            self.assertIn('หลายบัญชี' if ambiguous else 'ยังไม่พบชื่อ', window.match_status.get())
             window._activate_person()
             window._source_api.apply.assert_not_called()
+
+    def test_save_sends_only_automatically_resolved_identity(self):
+        window, result = editor(), inspection()
+        result['candidates'].insert(0, dict(copy.deepcopy(result['candidates'][0]), user_id='222', username='TEST-BETA-SITE'))
+        window._accept_inspection(result)
+        window._source_api.apply.return_value = clean_bell_reply(active(), TARGET['name'])
+        window._activate_person()
+        completed = window._results.get(timeout=3)
+        window._results.put(completed)
+        window._poll_results()
+        self.assertEqual(window._source_api.apply.call_args.args[3], UID)
+        self.assertEqual(window._runtime_binding['telegram_user_id'], UID)
+
+    def test_new_verification_clears_old_match_before_network_starts(self):
+        window = editor()
+        window._accept_inspection(inspection())
+        window._source_api.inspect.return_value = inspection()
+        window._verify_groups()
+        self.assertIsNone(window._resolved_person)
+        self.assertIsNone(window._inspection)
+        window.save_button.configure.assert_called_with(state='disabled')
 
     def test_failed_ack_clears_verified_identity_without_claiming_active(self):
         window = editor()
@@ -285,7 +390,8 @@ class PersonSourceEditorTests(unittest.TestCase):
         window._poll_results()
         self.assertEqual(window._runtime_binding, active()['binding'])
         self.assertEqual(window._revision, 'rev-1')
-        self.assertIn(UID, window.active_status.get())
+        self.assertIn(active()['binding']['source_username'], window.active_status.get())
+        self.assertNotIn(UID, window.active_status.get())
         self.assertNotIn(TOKEN, repr(vars(window)))
 
     def test_cancel_return_original_has_no_server_mutation(self):

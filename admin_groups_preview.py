@@ -9,7 +9,7 @@ from tkinter import ttk, messagebox
 
 from admin_groups_store import DEPARTMENTS
 from theme import C
-from person_source_api import PersonSourceError
+from person_source_api import PersonSourceError, resolved_person
 
 PURPOSES = {"attendance": "เช็คชื่อรอบ 1–3", "activity": "กิจกรรม / กลับที่นั่ง"}
 ALL_PURPOSES = ("attendance", "activity", "idle")
@@ -78,15 +78,14 @@ class DepartmentManager(tk.Toplevel):
         self._runtime_binding = None
         self._revision = None
         self._inspection = None
-        self._candidate_rows = []
+        self._resolved_person = None
         self._busy = False
         self._generation = 0
         self._results = queue.Queue()
         self._closed = threading.Event()
         self._edit_buttons = []
         self.active_status = tk.StringVar(value="กำลังโหลดแหล่งข้อมูลที่ใช้งานจริง…")
-        self.candidate_choice = tk.StringVar()
-        self.candidate_detail = tk.StringVar()
+        self.match_status = tk.StringVar()
         self.title("ตั้งค่ากลุ่มรายบุคคล" + ("" if source_api else " · แบบร่าง"))
         self.configure(bg=C["bg"])
         self.geometry(f"{min(940, self.winfo_screenwidth()-50)}x{min(760, self.winfo_screenheight()-85)}+30+35")
@@ -160,7 +159,7 @@ class DepartmentManager(tk.Toplevel):
                     font=SMALL, fg=C["muted"]).pack(anchor="w", pady=(4, 0))
         banner = tk.Frame(self, bg="#26321F", padx=22, pady=7)
         banner.pack(fill="x")
-        notice = ("เลือกกลุ่มและยืนยันตัวตนเพื่อเปิดใช้เฉพาะพนักงานคนนี้ • พนักงานคนอื่นใช้แหล่งเดิม"
+        notice = ("เลือกกลุ่มและค้นหาพนักงานเพื่อเปิดใช้เฉพาะคนนี้ • พนักงานคนอื่นใช้แหล่งเดิม"
                   if self._source_api else "การตั้งค่าเตรียมไว้ ยังไม่เปลี่ยนแหล่งข้อมูลจริง • ONLINE ยังใช้ตัวอ่านเดิม")
         self._label(banner, notice,
                     font=SMALL, fg="#D7EAB8").pack(anchor="w")
@@ -233,14 +232,9 @@ class DepartmentManager(tk.Toplevel):
         if self._source_api:
             self.verify_button = self._button(form, "ตรวจกลุ่มและค้นหาพนักงาน", self._verify_groups)
             self.verify_button.pack(anchor="w", pady=(4, 10))
-            self._label(form, "เลือกตัวตน Telegram ของพนักงานคนนี้", font=SMALL).pack(anchor="w")
-            self.candidate_combo = ttk.Combobox(form, textvariable=self.candidate_choice, state="readonly",
-                                               font=SMALL, style="PersonPreview.TCombobox")
-            self.candidate_combo.pack(fill="x", pady=(5, 3))
-            self.candidate_combo.bind("<<ComboboxSelected>>", self._candidate_changed)
-            self._label(form, textvariable=self.candidate_detail, font=SMALL, fg=C["muted"],
+            self._label(form, textvariable=self.match_status, font=SMALL, fg=C["gold_light"],
                         wraplength=710, justify="left").pack(anchor="w")
-        note = ("ตรวจด้วยบัญชี Telegram ที่ล็อกอินอยู่ แล้วเลือกตัวตนจากหลักฐานในกลุ่มก่อนบันทึก\nกลุ่มเช็คชื่อและกิจกรรมเลือกต่างหมวดได้ การตั้งค่านี้ใช้เฉพาะคนที่เลือก"
+        note = ("โปรแกรมจะหาชื่อพนักงานในกลุ่มที่เลือก เมื่อพบตรงกันแล้วจึงกดบันทึกเพื่อเปิดใช้งาน\nกลุ่มเช็คชื่อและกิจกรรมเลือกต่างหมวดได้ การตั้งค่านี้ใช้เฉพาะคนที่เลือก"
                 if self._source_api else "บันทึกกลุ่มเตรียมไว้สำหรับพนักงานคนนี้เท่านั้น\nสถานะ ผลเช็คชื่อ เวลา และการเตือนจริงยังใช้แหล่งข้อมูลเดิม")
         self._label(form, note,
                     fg=C["muted"], font=SMALL, wraplength=570, justify="left").pack(anchor="w", pady=(7, 3))
@@ -345,11 +339,9 @@ class DepartmentManager(tk.Toplevel):
 
     def _clear_inspection(self):
         self._inspection = None
-        self._candidate_rows = []
+        self._resolved_person = None
         if self._source_api:
-            self.candidate_choice.set("")
-            self.candidate_detail.set("")
-            self.candidate_combo.configure(values=())
+            self.match_status.set("")
             self._refresh_controls()
 
     def _refresh_controls(self):
@@ -359,8 +351,7 @@ class DepartmentManager(tk.Toplevel):
         self.reload_button.configure(state="disabled" if self._busy else "normal")
         self.verify_button.configure(state="normal" if ready else "disabled")
         self.original_button.configure(state="normal" if ready and self._runtime_binding else "disabled")
-        self.save_button.configure(state="normal" if ready and self._inspection and self._selected_candidate() else "disabled")
-        self.candidate_combo.configure(state="disabled" if self._busy else "readonly")
+        self.save_button.configure(state="normal" if ready and self._inspection and self._resolved_person else "disabled")
         for button in self._edit_buttons:
             button.configure(state="normal" if ready else "disabled")
 
@@ -429,7 +420,7 @@ class DepartmentManager(tk.Toplevel):
         if self._runtime_binding:
             binding = self._runtime_binding
             self.groups = {purpose: copy.deepcopy(binding["groups"].get(purpose)) for purpose in ALL_PURPOSES}
-            self.active_status.set(f"ใช้งานกลุ่มเฉพาะคนนี้แล้ว\n{binding['source_username']} · Telegram ID {binding['telegram_user_id']}")
+            self.active_status.set(f"ใช้งานกลุ่มเฉพาะคนนี้แล้ว\n{binding['source_username']}")
         else:
             self.active_status.set("ใช้งานแหล่งข้อมูลเดิมของโปรแกรม")
         self._refresh_groups()
@@ -445,38 +436,23 @@ class DepartmentManager(tk.Toplevel):
                               self._accept_inspection, "กำลังตรวจสิทธิ์เข้ากลุ่มและค้นหลักฐานของพนักงาน…")
 
     def _accept_inspection(self, response):
+        try:
+            candidate = resolved_person(self._target["name"], response)
+        except PersonSourceError as error:
+            self._clear_inspection()
+            self.match_status.set(str(error))
+            self.feedback.set(str(error))
+            return
         self._inspection = copy.deepcopy(response)
-        self._candidate_rows = copy.deepcopy(response["candidates"])
-        # Selection is always explicit, including when the broker finds one UID.
-        self.candidate_combo.configure(values=tuple(
-            f"{row['username']}  ·  Telegram ID {row['user_id']}" for row in self._candidate_rows))
-        self.candidate_choice.set("")
-        if self._candidate_rows:
-            self.feedback.set(f"พบตัวตน {len(self._candidate_rows)} รายการ · เลือกตัวตนของ {self.selected_name} ก่อนบันทึก")
-        else:
-            self._inspection = None
-            self.feedback.set(str(PersonSourceError("evidence_missing")))
-
-    def _selected_candidate(self):
-        if not self._source_api:
-            return None
-        index = self.candidate_combo.current()
-        return self._candidate_rows[index] if 0 <= index < len(self._candidate_rows) else None
-
-    def _candidate_changed(self, _event=None):
-        selected = self._selected_candidate()
-        lines = []
-        for item in selected["evidence"] if selected else []:
-            when = datetime.fromisoformat(item["at"].replace("Z", "+00:00"))
-            when = when.astimezone(timezone(timedelta(hours=7))).strftime("%d/%m %H:%M:%S")
-            lines.append(f"{PURPOSES[item['purpose']]} · {when} · ข้อความ {item['message_id']}")
-        self.candidate_detail.set("\n".join(lines))
+        self._resolved_person = candidate
+        self.match_status.set(f"พบ {candidate['username']} ในกลุ่มแล้ว")
+        self.feedback.set(f"พบชื่อของ {self.selected_name} แล้ว · กดบันทึกเพื่อเปิดใช้งานเฉพาะคนนี้")
         self._refresh_controls()
 
     def _activate_person(self):
         if self._busy or not self._runtime_loaded:
             return
-        candidate = self._selected_candidate()
+        candidate = self._resolved_person
         if not self._inspection or not candidate:
             self.feedback.set(str(PersonSourceError("unverified")))
             return
