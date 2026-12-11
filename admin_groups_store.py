@@ -12,6 +12,20 @@ from datetime import datetime, timedelta, timezone
 
 DEPARTMENTS = ("ONLINE", "ONLINE ชั่วคราว", "OFFICE", "88OK")
 PURPOSES = ("attendance", "activity", "idle")
+MAX_CUSTOM_DEPARTMENTS = 30
+MAX_DEPARTMENT_LENGTH = 40
+
+
+def clean_department_name(value):
+    """One admin-typed department label; built-in names keep their exact spelling."""
+    if not isinstance(value, str):
+        raise ValueError("กรุณาพิมพ์ชื่อแผนก")
+    name = " ".join(value.split())
+    if not name:
+        raise ValueError("กรุณาพิมพ์ชื่อแผนก")
+    if len(name) > MAX_DEPARTMENT_LENGTH or any(not ch.isprintable() for ch in name):
+        raise ValueError(f"ชื่อแผนกยาวได้ไม่เกิน {MAX_DEPARTMENT_LENGTH} ตัวอักษร และห้ามมีอักขระพิเศษที่มองไม่เห็น")
+    return name
 
 
 def settings_dir():
@@ -32,7 +46,7 @@ class PreviewStore:
 
     @staticmethod
     def _empty():
-        return {"schema": 1, "preview_only": True, "groups": [], "assignments": [],
+        return {"schema": 1, "preview_only": True, "departments": [], "groups": [], "assignments": [],
                 "account": {"label": "ยังไม่ได้เชื่อมต่อ", "status": "preview"}}
 
     def load(self):
@@ -77,6 +91,17 @@ class PreviewStore:
             raise ValueError("รองรับเฉพาะไฟล์ร่างการตั้งค่ากลุ่มเท่านั้น")
         result = PreviewStore._empty()
         groups, assignments = value.get("groups", []), value.get("assignments", [])
+        custom = value.get("departments", [])
+        if not isinstance(custom, list) or len(custom) > MAX_CUSTOM_DEPARTMENTS:
+            raise ValueError("รายการแผนกไม่ถูกต้อง")
+        known = {name.casefold() for name in DEPARTMENTS}
+        for item in custom:
+            name = clean_department_name(item)
+            if name.casefold() in known:
+                raise ValueError("มีแผนกชื่อนี้อยู่แล้ว")
+            known.add(name.casefold())
+            result["departments"].append(name)
+        allowed = DEPARTMENTS + tuple(result["departments"])
         if not isinstance(groups, list) or not isinstance(assignments, list) or len(groups) > 500 or len(assignments) > 2000:
             raise ValueError("รูปแบบไฟล์ร่างไม่ถูกต้อง")
         seen = set()
@@ -84,7 +109,7 @@ class PreviewStore:
             if not isinstance(group, dict):
                 raise ValueError("ข้อมูลกลุ่มไม่ถูกต้อง")
             entry = {k: str(group.get(k, "")).strip() for k in ("id", "title", "department", "purpose", "account_id")}
-            if not entry["id"] or not entry["title"] or not entry["account_id"] or entry["department"] not in DEPARTMENTS or entry["purpose"] not in PURPOSES:
+            if not entry["id"] or not entry["title"] or not entry["account_id"] or entry["department"] not in allowed or entry["purpose"] not in PURPOSES:
                 raise ValueError("กรุณาระบุแผนกและประเภทกลุ่มให้ครบ")
             # A chat cannot supply different departments, even through two accounts.
             for previous in result["groups"]:
@@ -100,7 +125,7 @@ class PreviewStore:
             if not isinstance(assignment, dict):
                 raise ValueError("ข้อมูลพนักงานไม่ถูกต้อง")
             entry = {k: str(assignment.get(k, "")).strip() for k in ("name", "department", "policy")}
-            if not entry["name"] or entry["department"] not in DEPARTMENTS or entry["policy"] not in ("manual", "verified_checkin"):
+            if not entry["name"] or entry["department"] not in allowed or entry["policy"] not in ("manual", "verified_checkin"):
                 raise ValueError("กรุณาระบุพนักงาน แผนก และวิธีย้ายให้ครบ")
             if entry["name"].casefold() in seen_names:
                 raise ValueError("พนักงานแต่ละคนมีแผนกได้ครั้งละหนึ่งแผนก")
@@ -148,6 +173,63 @@ class PreviewStore:
                 result.setdefault("groups", {purpose: None for purpose in PURPOSES})
                 return result
         return None
+
+    def departments(self):
+        """Built-in departments first, then the admin's own additions in creation order."""
+        return list(DEPARTMENTS) + list(self.data.get("departments", []))
+
+    def add_department(self, name):
+        name = clean_department_name(name)
+        if name.casefold() in {item.casefold() for item in self.departments()}:
+            raise ValueError("มีแผนกชื่อนี้อยู่แล้ว")
+        if len(self.data.get("departments", [])) >= MAX_CUSTOM_DEPARTMENTS:
+            raise ValueError(f"เพิ่มแผนกได้สูงสุด {MAX_CUSTOM_DEPARTMENTS} แผนก")
+        candidate = copy.deepcopy(self.data)
+        candidate.setdefault("departments", []).append(name)
+        self._commit_draft(candidate)
+        return name
+
+    def remove_department(self, name):
+        """Remove one admin-added, unused department; built-ins always remain."""
+        if name in DEPARTMENTS:
+            raise ValueError("แผนกหลักของระบบลบไม่ได้")
+        if name not in self.data.get("departments", []):
+            return False
+        if any(group["department"] == name for group in self.data["groups"]):
+            raise ValueError("แผนกนี้ยังมีกลุ่มอยู่ กรุณานำกลุ่มของแผนกนี้ออกก่อน")
+        if any(person["department"] == name for person in self.data["assignments"]):
+            raise ValueError("แผนกนี้ยังมีพนักงานอยู่ กรุณาเปลี่ยนแผนกของพนักงานก่อน")
+        candidate = copy.deepcopy(self.data)
+        candidate["departments"] = [item for item in candidate["departments"] if item != name]
+        self._commit_draft(candidate)
+        return True
+
+    def sync_group_titles(self, catalog=None):
+        """Copy renamed titles from a fresh Telegram read; IDs and choices never change.
+
+        Only an exact chat ID + account match updates a saved label. Groups that
+        are missing from the fresh read keep their previous title.
+        """
+        catalog = self.catalog if catalog is None else catalog
+        if not getattr(self, "catalog_is_live", False):
+            return 0
+        titles = {}
+        for item in catalog or []:
+            if isinstance(item, dict) and item.get("id") and str(item.get("title", "")).strip():
+                titles[(str(item["id"]), str(item.get("account_id", "")))] = str(item["title"]).strip()
+        candidate = copy.deepcopy(self.data)
+        changed = 0
+        saved = list(candidate["groups"])
+        for person in candidate["assignments"]:
+            saved.extend(group for group in (person.get("groups") or {}).values() if group)
+        for group in saved:
+            title = titles.get((group["id"], group["account_id"]))
+            if title and title != group["title"]:
+                group["title"] = title
+                changed += 1
+        if changed:
+            self._commit_draft(candidate)
+        return changed
 
     def registered_groups(self, department=None, purpose=None):
         """Only explicit program options; the Telegram dialog catalog is separate."""

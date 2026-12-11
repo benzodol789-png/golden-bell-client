@@ -2,7 +2,7 @@
 """Admin-owned Telegram account and prepared group options; readers stay unchanged."""
 from datetime import datetime, timedelta, timezone
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, simpledialog
 
 from admin_groups_store import DEPARTMENTS
 from theme import C
@@ -160,8 +160,12 @@ class GroupRegistry(tk.Toplevel):
 
     def _available_panel(self, parent):
         self._label(parent, "1  เลือกกลุ่มจาก Telegram", font=("Leelawadee UI", 13, "bold"), fg=C["gold_light"]).pack(anchor="w")
-        self.source_label = self._label(parent, "", fg=C["muted"], font=SMALL, wraplength=450, justify="left")
-        self.source_label.pack(anchor="w", pady=(5, 12))
+        source_row = tk.Frame(parent, bg=C["panel"])
+        source_row.pack(fill="x", pady=(5, 12))
+        self.refresh_button = self._button(source_row, "↻ รีเฟรชรายชื่อกลุ่ม", self._refresh, padx=10, pady=5)
+        self.refresh_button.pack(side="right", padx=(10, 0))
+        self.source_label = self._label(source_row, "", fg=C["muted"], font=SMALL, wraplength=330, justify="left")
+        self.source_label.pack(side="left", fill="x", expand=True)
         entry = tk.Entry(parent, textvariable=self.query, font=FONT, bg=C["field"], fg=C["text"],
                          insertbackground=C["gold_light"], relief="flat", highlightthickness=1,
                          highlightbackground=C["muted"])
@@ -170,14 +174,17 @@ class GroupRegistry(tk.Toplevel):
         form = tk.Frame(parent, bg=C["panel"])
         form.pack(side="bottom", fill="x", pady=(12, 0))
         self._label(form, "แผนก", font=SMALL).grid(row=0, column=0, sticky="w", padx=(0, 12), pady=4)
-        ttk.Combobox(form, textvariable=self.department, values=DEPARTMENTS, state="readonly", font=SMALL,
-                     style="GroupRegistry.TCombobox").grid(row=0, column=1, sticky="ew", pady=4)
+        self.department_combo = ttk.Combobox(form, textvariable=self.department, values=self.store.departments(),
+                                             state="readonly", font=SMALL, style="GroupRegistry.TCombobox")
+        self.department_combo.grid(row=0, column=1, sticky="ew", pady=4)
+        self._button(form, "+ แผนก", self._add_department, padx=10, pady=4).grid(row=0, column=2, sticky="ew", padx=(8, 0), pady=4)
+        self._button(form, "ลบแผนก", self._remove_department, padx=10, pady=4).grid(row=0, column=3, sticky="ew", padx=(6, 0), pady=4)
         self._label(form, "ใช้สำหรับ", font=SMALL).grid(row=1, column=0, sticky="w", padx=(0, 12), pady=4)
         ttk.Combobox(form, textvariable=self.purpose, values=list(PURPOSES), state="readonly", font=SMALL,
                      style="GroupRegistry.TCombobox").grid(row=1, column=1, sticky="ew", pady=4)
         form.columnconfigure(1, weight=1)
         self.add_button = self._button(form, "+ เพิ่มกลุ่มเป็นตัวเลือกในโปรแกรม", self._add, primary=True)
-        self.add_button.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.add_button.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(10, 0))
         self.available_tree = self._tree(parent, (("title", "ชื่อกลุ่ม", 275), ("id", "ID", 145)))
 
     def _registered_panel(self, parent):
@@ -230,8 +237,60 @@ class GroupRegistry(tk.Toplevel):
         if not accept_catalog(self.store, payload):
             self.feedback.set("ยังไม่ได้รับรายการกลุ่มจากบัญชีแอดมินที่ยืนยันแล้ว กรุณาลองโหลดใหม่")
             return
+        try:
+            renamed = self.store.sync_group_titles()
+        except Exception:
+            renamed = None
         self._render_available()
-        self.feedback.set(f"โหลดแล้ว {len(self.store.catalog)} กลุ่ม · เลือกกลุ่ม แผนก และประเภท แล้วกดเพิ่ม")
+        message = f"โหลดแล้ว {len(self.store.catalog)} กลุ่ม · เลือกกลุ่ม แผนก และประเภท แล้วกดเพิ่ม"
+        if renamed:
+            self._registered_changed()
+            message = f"โหลดแล้ว {len(self.store.catalog)} กลุ่ม · อัปเดตชื่อกลุ่มที่เปลี่ยน {renamed} รายการ"
+        elif renamed is None:
+            message += " · อัปเดตชื่อกลุ่มที่บันทึกไว้ไม่สำเร็จ"
+        self.feedback.set(message)
+
+    def _refresh(self):
+        """Read the admin's Telegram groups again; renamed saved groups follow by ID."""
+        self.feedback.set("กำลังอ่านรายชื่อกลุ่มจาก Telegram ใหม่…")
+        return self._connect()
+
+    def _set_departments(self, selected=None):
+        values = self.store.departments()
+        self.department_combo.configure(values=values)
+        self.department.set(selected if selected in values else values[0])
+        from admin_groups_preview import refresh_department_choices
+        refresh_department_choices(self.store)
+
+    def _add_department(self):
+        name = simpledialog.askstring("เพิ่มแผนก", "ชื่อแผนกใหม่", parent=self)
+        if name is None:
+            return
+        try:
+            name = self.store.add_department(name)
+        except ValueError as error:
+            messagebox.showerror("เพิ่มแผนกไม่ได้", str(error), parent=self)
+            return
+        except Exception:
+            messagebox.showerror("บันทึกไม่ได้", "ไม่สามารถบันทึกแผนกในเครื่องนี้ได้", parent=self)
+            return
+        self._set_departments(name)
+        self.feedback.set(f"เพิ่มแผนก {name} แล้ว · เลือกกลุ่มแล้วกดเพิ่มให้แผนกนี้ได้เลย")
+
+    def _remove_department(self):
+        name = self.department.get()
+        if not messagebox.askyesno("ลบแผนก", f"ลบแผนก {name} ออกจากตัวเลือก?", parent=self):
+            return
+        try:
+            removed = self.store.remove_department(name)
+        except ValueError as error:
+            messagebox.showerror("ลบแผนกไม่ได้", str(error), parent=self)
+            return
+        except Exception:
+            messagebox.showerror("บันทึกไม่ได้", "ไม่สามารถบันทึกแผนกในเครื่องนี้ได้", parent=self)
+            return
+        self._set_departments()
+        self.feedback.set(f"ลบแผนก {name} แล้ว" if removed else "ไม่พบแผนกนี้")
 
     def _add(self):
         if not getattr(self.store, "catalog_is_live", False):

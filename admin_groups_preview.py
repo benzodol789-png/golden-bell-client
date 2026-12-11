@@ -35,12 +35,25 @@ def refresh_registered_windows(store):
                 callback()
 
 
+def refresh_department_choices(store):
+    """Show newly added or removed departments in already open person windows."""
+    for manager in tuple(_windows.values()):
+        if manager.winfo_exists() and manager.store is store:
+            manager.department_combo.configure(values=store.departments())
+
+
 def remember_telegram_catalog(root, payload):
     """A login from the lobby supplies the same group list to later person windows."""
     if not isinstance(payload, dict):
         return
     from admin_group_registry import accept_catalog
-    accept_catalog(get_shared_store(root), payload)
+    store = get_shared_store(root)
+    if accept_catalog(store, payload):
+        try:
+            if store.sync_group_titles():
+                refresh_registered_windows(store)
+        except Exception:
+            pass  # A rename refresh must never break the login that supplied it.
 
 
 def open_manager(root, admin_name="", store=None, person=None, can_save=None, source_api=None):
@@ -205,7 +218,7 @@ class DepartmentManager(tk.Toplevel):
             department_row.pack(fill="x", pady=(0, 12))
         self._label(department_row, "แผนกของคนนี้", font=SMALL).pack(side="left", padx=(0, 16))
         self.department_combo = ttk.Combobox(department_row, textvariable=self.department,
-                                             values=DEPARTMENTS, state="readonly", font=FONT, width=23,
+                                             values=self.store.departments(), state="readonly", font=FONT, width=23,
                                              style="PersonPreview.TCombobox")
         self.department_combo.pack(side="right", fill="x", expand=True)
         self.department_combo.bind("<<ComboboxSelected>>", self._department_changed)
@@ -332,7 +345,7 @@ class DepartmentManager(tk.Toplevel):
             if not valid_target:
                 self.feedback.set("รายชื่อหรือการเชื่อมต่อเปลี่ยนแล้ว กรุณาปิดหน้าต่างนี้และคลิกขวาเลือกพนักงานอีกครั้ง")
                 return
-        if not self.selected_name or self.department.get() not in DEPARTMENTS:
+        if not self.selected_name or self.department.get() not in self.store.departments():
             self.feedback.set("เลือกแผนกของพนักงานคนนี้ก่อนบันทึก")
             return
         try:
@@ -620,7 +633,7 @@ class DepartmentManager(tk.Toplevel):
     def _choose_group(self, purpose):
         if (self._busy and self._phase != "inspect") or (self._source_api and not self._runtime_loaded):
             return
-        if not self._source_api and self.department.get() not in DEPARTMENTS:
+        if not self._source_api and self.department.get() not in self.store.departments():
             self.feedback.set("เลือกแผนกของพนักงานคนนี้ก่อนเลือกกลุ่ม")
             return
         name = self.selected_name
