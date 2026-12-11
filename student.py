@@ -1121,9 +1121,17 @@ def pilot_confirm_checkin():
         return
     if info.get("status_source") == "admin_telegram":
         pending = pilot_attendance.alert or {}
+        if pilot_activity.source_scope(pending) != pilot_activity.scope:
+            return
+        superseded = pilot_attendance.supersede(info.get("attendance_cycle"))
+        if pilot_attendance.outdated(checkin_state.get("alert"), info.get("attendance_cycle")):
+            # กลุ่มทดสอบโพสต์รอบใหม่แล้ว ป้ายของโพสต์ก่อนหมดความหมาย ปิดและไม่เตือนซ้ำ
+            close_checkin_popup(clear_alert=True)
+        if superseded:
+            pilot_save()
+            return
         if (not info.get("attendance_cycle")
-                or pending.get("attendance_cycle") != info.get("attendance_cycle")
-                or pilot_activity.source_scope(pending) != pilot_activity.scope):
+                or pending.get("attendance_cycle") != info.get("attendance_cycle")):
             return
     for number, color in enumerate(info.get("rounds") or [], 1):
         if color == "green":
@@ -1187,6 +1195,8 @@ def pilot_checkin_alert(data, received):
         data = {**data, "away": True}
     alert = pilot_attendance.accept(data, mono=received, wall=pilot_clock.now(received),
                                     clock_uncertainty=pilot_clock.uncertainty)
+    if pilot_attendance.outdated(checkin_state.get("alert")):
+        close_checkin_popup(clear_alert=True)  # โพสต์ทดสอบใหม่มาแล้ว ป้ายโพสต์เก่าจบ
     pilot_confirm_checkin()
     if data.get("waiting_for_return"):
         close_checkin_popup(clear_alert=True)

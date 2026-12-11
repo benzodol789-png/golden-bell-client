@@ -6,6 +6,7 @@ can end an activity. The five-second display margin never changes actual overdue
 """
 from datetime import datetime
 import math
+import re
 import time
 
 
@@ -228,6 +229,20 @@ class ActivityClock:
         return True
 
 
+# Bell gives every test-group post its own identity: "<uid>:<revision>@<12-digit post>".
+_POST = re.compile(r"([1-9][0-9]{0,19}:[A-Za-z0-9_-]{1,160})@([0-9]{12})")
+# The status names a test group's newest post after its cycle start: "<start>#<post>".
+_CYCLE_POST = re.compile(r"[^#]{1,64}#([1-9][0-9]{0,11})")
+
+
+def _post(identity):
+    """Split a test-group post number from its binding; other identities have none."""
+    match = _POST.fullmatch(identity)
+    if match and int(match.group(2)) > 0:
+        return match.group(1), int(match.group(2))
+    return identity, None
+
+
 def _alert_parts(identifier):
     if not isinstance(identifier, str) or len(identifier) > 1024:
         return None
@@ -291,9 +306,16 @@ class AttendanceGate:
                 or alert.get("timeout", 600) != 600 or parts[1] in self.completed):
             return None
         if self.parts is not None:
-            if parts[0] != self.parts[0] or parts[2] < self.parts[2]:
+            base, post = _post(parts[0])
+            current, current_post = _post(self.parts[0])
+            if base != current:
                 return None
-            if parts[1] == self.parts[1] and parts[3] < self.parts[3]:
+            if post != current_post:
+                # A test-group post is a round of its own: a newer post replaces the
+                # last one whatever its round number; an older post never returns.
+                if post is not None and current_post is not None and post < current_post:
+                    return None
+            elif parts[2] < self.parts[2] or (parts[1] == self.parts[1] and parts[3] < self.parts[3]):
                 return None
         waiting = alert.get("waiting_for_return") is True
         deadline = alert.get("deadline")
@@ -344,6 +366,40 @@ class AttendanceGate:
             self.completed = set(sorted(self.completed)[-32:])
         self.monotonic_deadline = None
         return True
+
+    def supersede(self, cycle):
+        """End a test-group post once the status names a newer post.
+
+        Bell names the group's newest post in the attendance cycle ("<start>#<post>").
+        A newer post means the pending one can never be the current round again,
+        even when Bell never alerts the new post (checked at once), so its popup
+        and reminder are over. Ordinary rounds carry no post and never end here.
+        """
+        match = _CYCLE_POST.fullmatch(cycle) if isinstance(cycle, str) else None
+        if match is None or self.alert is None or self.parts[1] in self.completed:
+            return False
+        current = _post(self.parts[0])[1]
+        if current is None or int(match.group(1)) <= current:
+            return False
+        return self.complete()
+
+    def outdated(self, shown, cycle=None):
+        """Whether a shown popup is for an older test-group post than the newest known.
+
+        The newest is the pending alert's post or the post the status names. A
+        popup without a post (an ordinary round) is never outdated here.
+        """
+        parts = _alert_parts(shown.get("alert_id")) if isinstance(shown, dict) else None
+        if parts is None or self.parts is None:
+            return False
+        base, post = _post(parts[0])
+        current, newest = _post(self.parts[0])
+        if post is None or base != current:
+            return False
+        match = _CYCLE_POST.fullmatch(cycle) if isinstance(cycle, str) else None
+        if match:
+            newest = max(newest or 0, int(match.group(1)))
+        return newest is not None and post < newest
 
     def dump(self):
         return {"schema": 1, "alert": self.alert, "completed": sorted(self.completed),

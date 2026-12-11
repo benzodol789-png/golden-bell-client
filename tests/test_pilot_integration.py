@@ -428,6 +428,39 @@ class PilotIntegrationTests(unittest.TestCase):
             self.checkin(packet)
         self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
 
+    def test_newer_test_group_post_closes_the_pending_popup_without_a_reminder(self):
+        cycle = "2026-12-05T13:00:00+00:00"
+        first = self.bound_alert(alert_id="1234567890:revision-one@000000000042|2026-12-05|night|1|0",
+                                 attendance_cycle=cycle + "#42")
+        self.member(self.bound_person(activity="", since="", attendance_cycle=cycle + "#42"))
+        self.checkin(first)
+        self.assertEqual(self.ns["checkin_state"]["alert"]["alert_id"], first["alert_id"])
+        # An older or the same post leaves the popup alone.
+        self.member(self.bound_person(activity="", since="", attendance_cycle=cycle + "#41"), 105)
+        self.assertIsNotNone(self.ns["checkin_state"]["alert"])
+        # The tester posts again and checks it before Bell alerts it: the status
+        # names post 44, so post 42's popup closes and never reminds.
+        self.member(self.bound_person(activity="", since="", attendance_cycle=cycle + "#44",
+                                      rounds=["gray", "green", "gray"]), 110)
+        self.assertIsNone(self.ns["checkin_state"]["alert"])
+        self.member(self.bound_person(activity="", since="", attendance_cycle=cycle + "#44",
+                                      rounds=["gray", "green", "gray"]), 520)
+        self.time.value = 530
+        self.call("pilot_tick")
+        self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
+
+    def test_silent_newer_test_group_post_closes_the_older_popup(self):
+        cycle, ident = "2026-12-05T13:00:00+00:00", "1234567890:revision-one@%012d|2026-12-05|night|1|%d"
+        self.member(self.bound_person(activity="", since="", attendance_cycle=cycle + "#42"))
+        self.checkin(self.bound_alert(alert_id=ident % (42, 0), attendance_cycle=cycle + "#42"))
+        self.assertIsNotNone(self.ns["checkin_state"]["alert"])
+        # Post 44 arrives as a silent post-return window: post 42's popup is over.
+        self.time.value = 150
+        self.checkin(self.bound_alert(alert_id=ident % (44, 1), attendance_cycle=cycle + "#44",
+                                      deadline=WALL + 650))
+        self.assertIsNone(self.ns["checkin_state"]["alert"])
+        self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
+
     def test_unavailable_same_binding_keeps_activity_clock_and_suppresses_attendance_freshness(self):
         self.member(self.bound_person())
         self.member(self.bound_person(match="source_unavailable"), 110)

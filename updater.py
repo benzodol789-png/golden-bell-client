@@ -22,7 +22,7 @@ import time
 
 import requests
 
-APP_VERSION = "3.6.24"
+APP_VERSION = "3.6.25"
 GITHUB_REPO = "benzodol789-png/golden-bell-client"
 API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 _HEADERS = {"Accept": "application/vnd.github+json", "User-Agent": "golden-bell-updater"}
