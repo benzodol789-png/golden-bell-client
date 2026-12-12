@@ -105,6 +105,7 @@ class SilentUpdateTests(unittest.TestCase):
               "tray_icon": SimpleNamespace(running=ready), "autojoin": {"room": "Room" if ready else ""},
               "name_entry": Mock(), "show_window": Mock(), "state": {"room": None}}
         ns["name_entry"].get.return_value = "Employee" if ready else ""
+        functions("student.py", {"clean_name", "entry_name"}, ns)
         node = next(node for node in source("student.py").body if isinstance(node, ast.If)
                     and isinstance(node.test, ast.BoolOp)
                     and any(isinstance(n, ast.Name) and n.id == "SILENT_UPDATE" for n in ast.walk(node.test)))

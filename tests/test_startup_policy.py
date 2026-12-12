@@ -139,7 +139,7 @@ class StartupPolicyTests(unittest.TestCase):
                 self.assertTrue(finished.wait(1))
 
     def test_saved_name_read_does_not_create_profile_on_first_launch(self):
-        namespace = functions_from("student.py", {"name_store_path", "load_saved_name"},
+        namespace = functions_from("student.py", {"name_store_path", "load_saved_name", "clean_name"},
                                    {"os": os, "app_dir": lambda: "unused"})
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"APPDATA": folder}):
             self.assertEqual(namespace["load_saved_name"](), "")

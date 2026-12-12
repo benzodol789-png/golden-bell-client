@@ -1,4 +1,4 @@
-"""Resolve one verified Telegram UID using exact names, never approximate names."""
+"""Resolve one verified Telegram UID by exact name or the unique NAME of DEPT-NAME-SITE; never fuzzy."""
 import copy
 import re
 import unicodedata
@@ -9,7 +9,6 @@ _HOURS = r'(?:08[.:]00\s*-\s*20[.:]00|11[.:]00\s*-\s*23[.:]00|20[.:]00\s*-\s*08[
 _SHIFT = re.compile(r'(?:\s+' + _HOURS + r'|\s*\(\s*' + _HOURS + r'\s*\)|\s*\[\s*'
                     + _HOURS + r'\s*\])\s*$', re.IGNORECASE)
 _BARE = re.compile(r'[^\W_]+(?:_[^\W_]+)*', re.UNICODE)
-_SITE = re.compile(r'(?=[a-z0-9]*[0-9])[a-z0-9]+')
 
 
 class NameMatchError(ValueError):
@@ -43,32 +42,38 @@ def normalized_name(value):
     return re.sub(r'\s*-\s*', '-', re.sub(r'\s+', ' ', value)).casefold()
 
 
+_STRUCTURED = re.compile(
+    r'(?P<dept>[a-z]+)-(?P<name>[^\W_]+(?:_[^\W_]+)*)'
+    r'(?:$|-tt-(?=[a-z0-9]*[0-9])[a-z0-9]+(?![a-z0-9])'
+    r'|[-\s]+(?=[a-z0-9]*[0-9])[a-z0-9]+(?![a-z0-9])|\s*[(\[])', re.UNICODE)
+
+
 def structured_core(name):
-    """An anchored department/core/site format; arbitrary middle words stay names."""
-    parts = name.split('-')
-    if len(parts) < 2 or parts[0] not in PREFIXES or not _BARE.fullmatch(parts[1]):
-        return None
-    tail = parts[2:]
-    if not tail or (len(tail) == 1 and _SITE.fullmatch(tail[0])):
-        return parts[1]
-    if len(tail) == 2 and tail[0] == 'tt' and _SITE.fullmatch(tail[1]):
-        return parts[1]
-    return None
+    """DEPT-NAME-SITE: the NAME part, which is unique per employee.
+
+    The department must be a known prefix and the site (the work the employee
+    covers) must contain a digit; anything after the site, such as hours in
+    any format or decorations, is ignored. A name of the form DEPT-NAME alone
+    is accepted too.
+    """
+    hit = _STRUCTURED.match(name)
+    return hit.group('name') if hit and hit.group('dept') in PREFIXES else None
 
 
 def resolve_person(employee_name, candidates):
     """Return one candidate only when every matching name refers to the same UID.
 
-    A full typed name must match the full name. Only a bare nickname may match
-    the core of a recognized structured name. Exact nicknames and structured
-    matches are considered together so an exact nickname cannot hide a collision.
+    Names follow DEPT-NAME-SITE and NAME is unique, so a bare nickname or a
+    structured program name matches any structured Telegram name with the same
+    NAME, whatever its department, site or trailing text. Exact and NAME matches
+    are considered together so an exact name cannot hide a collision.
     """
     target = normalized_name(employee_name)
     if not target:
         raise NameMatchError('person_not_found')
     if not isinstance(candidates, list):
         raise NameMatchError('invalid_response')
-    bare = bool(_BARE.fullmatch(target))
+    core = target if _BARE.fullmatch(target) else structured_core(target)
     matches = {}
     for candidate in candidates:
         if (not isinstance(candidate, dict) or not isinstance(candidate.get('user_id'), str)
@@ -76,7 +81,7 @@ def resolve_person(employee_name, candidates):
                 or not isinstance(candidate.get('username'), str)):
             raise NameMatchError('invalid_response')
         name = normalized_name(candidate['username'])
-        if name and (name == target or (bare and structured_core(name) == target)):
+        if name and (name == target or (core and structured_core(name) == core)):
             matches.setdefault(candidate['user_id'], candidate)
     if not matches:
         raise NameMatchError('person_not_found')

@@ -19,7 +19,7 @@ SOURCE = Path(__file__).resolve().parents[1] / "student.py"
 HELPERS = {"pilot_save", "pilot_identity", "pilot_confirm_checkin", "pilot_member_status",
            "pilot_checkin_alert", "pilot_tick", "on_checkin_alert", "on_checkin_alert_clear",
            "on_break_warning", "on_break_warning_clear", "on_members_status", "disconnect",
-           "enter_room_on_double_click"}
+           "enter_room_on_double_click", "clean_name", "entry_name"}
 
 
 def person(activity="ปวดน้อย", elapsed=0, rounds=None):

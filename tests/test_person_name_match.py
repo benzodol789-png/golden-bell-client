@@ -43,10 +43,37 @@ class NameResolutionTests(unittest.TestCase):
         result = resolve_person('ALPHA', [person('ALPHA'), person('FT-ALPHA-TT-789BET')])
         self.assertEqual(result['user_id'], '1234567890')
 
-    def test_full_name_never_falls_back_to_core_or_similar_site(self):
-        for name in ('FT-ALPHA-TT-789BE', 'ODOL-ALPHA-789BET', 'FT-ALPHA-88OK'):
+    def test_structured_program_name_matches_by_its_unique_name_part(self):
+        # Names are DEPT-NAME-SITE and NAME never repeats, so a person who moved
+        # department or site, or typed it differently, is still the same person.
+        for name in ('FT-ALPHA-TT-789BE', 'ODOL-ALPHA-789BET', 'FT-ALPHA-88OK', 'DODL-ALPHA-AK78',
+                     'ODOL-ALPHA'):
             with self.subTest(name=name):
-                self.assert_code(name, [person('FT-ALPHA-TT-789BET')], 'person_not_found')
+                self.assertEqual(resolve_person(name, [person('FT-ALPHA-TT-789BET')])['user_id'], '1234567890')
+
+    def test_text_after_the_site_is_ignored(self):
+        for name in ('AMOL-ALPHA-AB66( 20.00 - 08.00 น. )', 'AMOL-ALPHA-12win ➰ 08.00 - 20.00น.',
+                     'AMOL-ALPHA-iOS123 𝟐𝟎.𝟎𝟎 - 𝟎𝟖.𝟎𝟎', 'AMOL-ALPHA IOS123', 'ODOL-ALPHA-123PG(VIP)',
+                     'AMOL-ALPHA-CD98 8:00-20:00', 'ODOL-ALPHA-GH789💦', 'AMOL-ALPHA-EF39 (20.00-08.00น.)'):
+            with self.subTest(name=name):
+                for selected in ('ALPHA', 'ODOL-ALPHA-789BET'):
+                    self.assertEqual(resolve_person(selected, [person('AMOL-BETA-88OK', '222'), person(name)])['user_id'],
+                                     '1234567890')
+
+    def test_name_part_needs_known_department_and_a_site_with_a_digit(self):
+        for name in ('FT-ALPHA-SUPERVISOR', 'FT-ALPHA-TT', 'XX-ALPHA-789BET', 'FT-ALPHA BETA', 'FT-ALPHA.789BET'):
+            with self.subTest(name=name):
+                self.assert_code('ALPHA', [person(name)], 'person_not_found')
+                self.assert_code('ODOL-ALPHA-789BET', [person(name)], 'person_not_found')
+
+    def test_same_name_part_on_two_uids_is_ambiguous_for_structured_program_names(self):
+        self.assert_code('ODOL-ALPHA-789BET', [person('FT-ALPHA-88OK (08.00-20.00)'), person('AMOL-ALPHA IOS123', '222')],
+                         'person_ambiguous')
+
+    def test_unstructured_full_name_still_needs_the_exact_name(self):
+        for selected in ('ALPHA BETA', 'UNKNOWN-ALPHA-789BET', 'FT-ALPHA-SUPERVISOR'):
+            with self.subTest(selected=selected):
+                self.assert_code(selected, [person('FT-ALPHA-TT-789BET')], 'person_not_found')
 
     def test_substrings_prefixes_edits_and_arbitrary_unknown_structures_never_match(self):
         cases = [('ALP', 'FT-ALPHA-789BET'), ('ALPHA', 'FT-ALPHAX-789BET'),

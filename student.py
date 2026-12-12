@@ -155,12 +155,21 @@ def name_store_path(create=True):
         return None
 
 
+def clean_name(value):
+    """ชื่อที่พิมพ์เอง: ตัดตัวอักษรล่องหน (เช่น NUL จากปุ่มที่เผลอกดหรือข้อความที่วาง) ออก
+    strip() ตัดได้แค่ช่องว่าง ตัวล่องหนจึงเคยหลุดไปถึงเซิร์ฟเวอร์ แล้วแอปแอดมินผูกกลุ่มให้ไม่ได้"""
+    if not isinstance(value, str):
+        return ""
+    return "".join(" " if ch.isspace() else ch for ch in value
+                   if ch.isprintable() or ch.isspace()).strip()
+
+
 def load_saved_name():
     try:
         path = name_store_path(create=False)
         if path and os.path.exists(path):
             with open(path, "r", encoding="utf-8") as f:
-                return f.read().strip()
+                return clean_name(f.read())
     except Exception:
         pass
     return ""
@@ -617,10 +626,14 @@ if _saved_name:
     name_entry.insert(0, _saved_name)  # ✅ เติมชื่อที่เคยใช้ให้อัตโนมัติ
 
 
+def entry_name():
+    return clean_name(name_entry.get())
+
+
 def _announce_identity(*_args):
     # พิมพ์ชื่อแล้วบอกเซิร์ฟเวอร์เลย — ระบบจะรู้ว่าต้องเตือนเช็คชื่อคนนี้ไหม
     try:
-        who = name_entry.get().strip()
+        who = entry_name()
         if who and sio.connected:
             sio.emit("set_identity", {"name": who, "version": updater.APP_VERSION,
                                       "supports_person_sources": True})
@@ -1095,7 +1108,7 @@ def pilot_save():
 
 
 def pilot_identity():
-    name = (state.get("name") or name_entry.get() or "").strip()
+    name = clean_name(state.get("name") or name_entry.get() or "")
     if name == pilot_state["name"]:
         return
     pilot_activity.clear()
@@ -1275,7 +1288,7 @@ def request_my_stats():
         messagebox.showwarning("⚠️ ยังไม่เชื่อมต่อ",
                                "ยังเชื่อมต่อเซิร์ฟเวอร์ไม่ได้ — รอสักครู่แล้วลองใหม่")
         return
-    who = name_entry.get().strip() or state.get("name") or ""
+    who = entry_name() or state.get("name") or ""
     if not who:
         messagebox.showwarning("⚠️ แจ้งเตือน", "กรุณาใส่ชื่อก่อน แล้วค่อยกดดูสถิติ")
         return
@@ -1528,7 +1541,7 @@ def join_selected():
     if not state["connected"]:
         messagebox.showwarning("⚠️ ยังไม่เชื่อมต่อ", "ยังเชื่อมต่อเซิร์ฟเวอร์ไม่ได้\nตรวจสอบว่าเปิดเซิร์ฟเวอร์แล้ว และอยู่เครือข่ายเดียวกัน")
         return
-    name = name_entry.get().strip()
+    name = entry_name()
     if not name:
         messagebox.showwarning("⚠️ แจ้งเตือน", "กรุณาใส่ชื่อก่อน")
         return
@@ -1568,7 +1581,7 @@ def try_auto_join(rooms):
     room = autojoin["room"]
     if autojoin["tried"] or not room or state["room"]:
         return
-    name = name_entry.get().strip()
+    name = entry_name()
     if not name or not any(r.get("name") == room for r in rooms):
         return  # ยังไม่มีห้องนี้ (เช่น เซิร์ฟเวอร์เพิ่งเริ่มใหม่ แอดมินยังไม่สร้าง) — รอรายการห้องรอบหน้า
     autojoin["tried"] = True
@@ -1986,7 +1999,7 @@ def connect():
     root.after(0, _apply)
     # 🔔 บอกชื่อให้เซิร์ฟเวอร์รู้ทันที — จะได้เตือนเช็คชื่อแม้ยังไม่ได้เข้าห้อง
     try:
-        who = (state["name"] or name_entry.get() or "").strip()
+        who = clean_name(state["name"] or name_entry.get() or "")
         if who:
             sio.emit("set_identity", {"name": who, "version": updater.APP_VERSION,
                                       "supports_person_sources": True})
@@ -2177,7 +2190,7 @@ updater.restart_args = lambda: (["--silent-update"] if SILENT_UPDATE else
                                 (["--tray"] if root.state() == "withdrawn" else []))
 
 if START_HIDDEN and not SILENT_UPDATE:
-    if not (tray_icon.running and autojoin["room"] and name_entry.get().strip()):
+    if not (tray_icon.running and autojoin["room"] and entry_name()):
         show_window()  # ซ่อนไม่ได้ หรือยังต้องเลือกห้องเอง — โชว์หน้าต่างเลย
     else:
         # เข้าห้องเดิมไม่ได้ภายในเวลาที่ควร (ห้องถูกลบ / เน็ตยังไม่มา) — โชว์หน้าต่างให้เลือกเอง
