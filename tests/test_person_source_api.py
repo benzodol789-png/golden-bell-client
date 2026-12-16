@@ -8,11 +8,11 @@ import tempfile
 import threading
 from types import MethodType, SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 
 from admin_groups_preview import DepartmentManager
 from admin_groups_store import PreviewStore
-from person_source_api import PersonSourceAPI, PersonSourceError, clean_bell_reply, group_ids
+from person_source_api import PersonSourceAPI, PersonSourceError, account_rows, clean_bell_reply, group_ids
 from telegram_admin_broker import BrokerClient, BrokerError
 
 
@@ -23,6 +23,7 @@ TARGET = {'name': 'TEST-ALPHA-SITE', 'identity': 'sid-current', 'room': 'Fixture
 GROUPS = {'attendance': {'id': '-1001111111111', 'title': 'OL temporary', 'account_id': 'account1'},
           'activity': {'id': '-1002222222222', 'title': 'LKA', 'account_id': 'account2'}}
 UID = '1234567890'
+PICKED = 'Omega ทดสอบ'  # A Telegram name that does not match the employee name.
 
 
 def inspection():
@@ -30,6 +31,12 @@ def inspection():
             'candidates': [{'user_id': UID, 'username': 'TEST-ALPHA-SITE (08.00-20.00)',
                             'evidence': [{'purpose': 'activity', 'chat_id': GROUPS['activity']['id'],
                                           'message_id': 12, 'at': '2026-12-09T04:08:48+00:00'}]}]}
+
+
+def picked_inspection(username=PICKED, user_id=UID):
+    value = inspection()
+    value['candidates'][0].update(username=username, user_id=user_id)
+    return value
 
 
 def active():
@@ -90,14 +97,22 @@ class PersonSourceTests(unittest.TestCase):
             self.verified()
         self.assertEqual(error.exception.code, 'group_unavailable')
         self.assertEqual(self.calls, [])
+        self.broker.inspect_person.assert_called_once()
         self.broker.close.assert_called_once()
 
     def test_account_change_after_inspect_requires_fresh_inspection(self):
-        checked = self.verified()
-        self.account_loader.return_value = {'account_id': 'broker-' + 'z' * 32, 'account_token': TOKEN}
-        with self.assertRaises(PersonSourceError) as error:
-            self.apply(checked)
-        self.assertEqual(error.exception.code, 'login_required')
+        for bind, reader, code in ((self.apply, inspection(), 'login_required'),
+                                   (self.pick, picked_inspection(), 'account_changed')):
+            with self.subTest(code=code):
+                self.account_loader.return_value = {'account_id': ACCOUNT, 'account_token': TOKEN}
+                self.broker.inspect_person.return_value = reader
+                checked = self.verified()
+                self.account_loader.return_value = {'account_id': 'broker-' + 'z' * 32, 'account_token': TOKEN}
+                with self.assertRaises(PersonSourceError) as error:
+                    bind(checked)
+                self.assertEqual(error.exception.code, code)
+        self.assertIn('ลองเชื่อมใหม่', str(error.exception))  # The new login only needs a new list.
+        self.assertEqual(self.broker.inspect_person.call_count, 2)  # Both refused before another read.
         self.broker.binding_grant.assert_not_called()
 
     def test_changed_group_or_unselected_uid_cannot_be_granted(self):
@@ -172,6 +187,106 @@ class PersonSourceTests(unittest.TestCase):
         self.broker.binding_grant.assert_called_once()
         self.assertEqual(len(self.calls), 1)
 
+    def pick(self, checked, account=None, current=None):
+        account = {'user_id': UID, 'username': PICKED} if account is None else account
+        return self.api.apply_account(TARGET, GROUPS, checked, account, 'rev-0', current or self.current)
+
+    def test_account_picked_by_the_admin_is_bound_to_the_selected_person(self):
+        self.broker.inspect_person.return_value = picked_inspection()
+        checked = self.verified()
+        with self.assertRaises(PersonSourceError) as error:
+            self.apply(checked)
+        self.assertEqual(error.exception.code, 'person_not_found')
+        self.reply['binding']['source_username'] = PICKED
+        self.assertEqual(self.pick(checked), clean_bell_reply(self.reply, TARGET['name']))
+        # The picked name puts that account first in the reader's capped list.
+        self.broker.inspect_person.assert_called_with(TOKEN, PICKED, group_ids(GROUPS))
+        self.broker.binding_grant.assert_called_once_with(TOKEN, TARGET['name'], group_ids(GROUPS), UID)
+        self.assertEqual(self.calls, [('person_source_apply', {
+            'sid': TARGET['identity'], 'name': TARGET['name'], 'room': TARGET['room'],
+            'grant_id': 'd' * 32, 'grant_token': GRANT, 'expected_revision': 'rev-0'})])
+
+    def test_picked_account_gone_or_renamed_on_the_fresh_read_is_not_bound(self):
+        gone = picked_inspection()
+        gone['candidates'] = []
+        for fresh in (gone, picked_inspection('Omega 2'), picked_inspection(user_id='222')):
+            with self.subTest(fresh=fresh['candidates']):
+                self.broker.inspect_person.side_effect = [picked_inspection(), fresh]
+                with self.assertRaises(PersonSourceError) as error:
+                    self.pick(self.verified())
+                self.assertEqual(error.exception.code, 'account_changed')
+        self.broker.binding_grant.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_only_an_account_from_the_shown_list_can_be_bound(self):
+        self.broker.inspect_person.return_value = picked_inspection()
+        checked = self.verified()
+        for account in ({'user_id': '222', 'username': PICKED}, {'user_id': UID, 'username': 'Omega 2'},
+                        {'user_id': UID}, {}):
+            with self.subTest(account=account), self.assertRaises(PersonSourceError) as error:
+                self.pick(checked, account)
+            self.assertEqual(error.exception.code, 'account_changed')
+        self.assertEqual(self.broker.inspect_person.call_count, 1)
+        self.broker.binding_grant.assert_not_called()
+
+    def test_account_that_may_belong_to_another_name_is_explained_with_the_way_out(self):
+        for bind, reader in ((self.pick, picked_inspection()), (self.apply, inspection())):
+            self.broker.inspect_person.return_value = reader
+            self.reply = {'ok': False, 'error': 'revision_conflict', 'message': TOKEN}
+            with self.subTest(bind=bind.__name__), self.assertRaises(PersonSourceError) as error:
+                bind(self.verified())
+            self.assertEqual(error.exception.code, 'account_conflict')
+            for words in ('พนักงานคนอื่น', 'ชื่อเดิม', 'กลับไปใช้แหล่งเดิม'):
+                self.assertIn(words, str(error.exception))
+            self.assertNotIn(TOKEN, str(error.exception))
+
+    def test_busy_reader_is_tried_again_for_reads_only(self):
+        busy = [BrokerError('invalid_state'), BrokerError('rate_limited'), inspection()]
+        self.broker.inspect_person.side_effect = list(busy)
+        with patch('person_source_api.time.sleep') as sleep:
+            checked = self.verified()
+        self.assertEqual(sleep.call_args_list, [call(2.1), call(2.1)])
+        self.broker.inspect_person.side_effect = BrokerError('invalid_state')
+        with patch('person_source_api.time.sleep'), self.assertRaises(PersonSourceError) as error:
+            self.verified()
+        self.assertEqual(error.exception.code, 'invalid_state')
+        self.assertIn('กำลังอ่าน', str(error.exception))
+        self.assertEqual(self.broker.inspect_person.call_count, 6)  # Three tries each time, then the admin decides.
+        self.broker.inspect_person.side_effect = None
+        self.broker.binding_grant.side_effect = BrokerError('rate_limited')
+        with patch('person_source_api.time.sleep') as sleep, self.assertRaises(PersonSourceError) as error:
+            self.apply(checked)
+        self.assertEqual(error.exception.code, 'rate_limited')
+        sleep.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_search_text_only_ranks_the_reader_list(self):
+        self.api.inspect(TARGET, GROUPS, self.current, search='  Omega ')
+        self.broker.inspect_person.assert_called_once_with(TOKEN, 'Omega', group_ids(GROUPS))
+        for text in ('', '   ', 'two\nlines', 'x' * 257, 5):
+            with self.subTest(text=text), self.assertRaises(PersonSourceError) as error:
+                self.api.inspect(TARGET, GROUPS, self.current, search=text)
+            self.assertEqual(error.exception.code, 'invalid_request')
+        self.assertEqual(self.broker.inspect_person.call_count, 1)
+
+    def test_account_rows_show_the_newest_photo_and_bot_use_newest_first(self):
+        value = self.verified()
+        photo = {'purpose': 'attendance', 'chat_id': GROUPS['attendance']['id'], 'message_id': 30,
+                 'at': '2026-12-15T11:26:10+00:00'}
+        older_photo = dict(photo, message_id=20, at='2026-12-15T02:04:13+00:00')
+        value['candidates'] = [
+            {'user_id': '1', 'username': 'Bot only', 'evidence': [dict(value['candidates'][0]['evidence'][0])]},
+            {'user_id': '2', 'username': 'Photo twice', 'evidence': [older_photo, photo]},
+            {'user_id': '10', 'username': 'Both', 'evidence': [
+                older_photo, dict(photo, purpose='activity', at='2026-12-15T12:00:00+00:00')]},
+        ]
+        rows = account_rows(value)
+        self.assertEqual([(row['user_id'], row['username'], row['photo'], row['activity']) for row in rows], [
+            ('10', 'Both', '15/12 09:04', '15/12 19:00'),
+            ('2', 'Photo twice', '15/12 18:26', None),
+            ('1', 'Bot only', None, '09/12 11:08'),
+        ])
+
     def test_stale_sid_prevents_read_inspect_and_apply_requests(self):
         checked = self.verified()
         self.current.return_value = False
@@ -220,6 +335,13 @@ class PersonSourceTests(unittest.TestCase):
             with self.subTest(reply=list(reply)), self.assertRaises(PersonSourceError) as error:
                 self.apply(checked)
             self.assertNotIn(TOKEN, str(error.exception))
+
+    def test_a_name_typed_again_in_other_letter_case_is_still_the_same_person(self):
+        # The server keeps the spelling from the day the person was bound.
+        for name in ('Test-Alpha-Site', ' TEST-ALPHA-SITE '):
+            with self.subTest(name=name):
+                loaded = self.api.get(dict(TARGET, name=name), self.current)
+                self.assertEqual(loaded['binding'], active()['binding'])
 
     def test_reply_metadata_drops_secrets_and_checks_revision(self):
         reply = active()
@@ -288,11 +410,15 @@ def editor():
                              _dirty=set(), _edit_buttons=[Mock()], match_status=Value(), match_label=Mock(),
                              active_status=Value('original'), feedback=Value(),
                              reload_button=Mock(), original_button=Mock(), retry_button=Mock(),
+                             _choice_inspection=None, _picker=None, _picker_note='', choose_button=Mock(),
+                             _show_choice=Mock(), _room_people=dict,
                              _refresh_groups=Mock(), _capture_form=Mock(), after=Mock(), after_cancel=Mock())
     for name in ('_target_current', '_clear_inspection', '_refresh_controls',
                  '_start_operation', '_poll_results', '_load_active', '_accept_active', '_verify_groups',
                  '_accept_inspection', '_activate_person', '_return_original', '_choices_ready', '_schedule_auto',
-                 '_auto_start', '_retry_auto', '_set_group', '_clear_group', '_changed', '_on_destroy'):
+                 '_auto_start', '_retry_auto', '_set_group', '_clear_group', '_changed', '_on_destroy',
+                 '_offered', '_use_account', '_search_accounts', '_render_picker', '_close_picker', '_keeps_list', '_tell',
+                 '_taken'):
         setattr(window, name, MethodType(getattr(DepartmentManager, name), window))
     window._source_api.get.return_value = {'binding': None, 'revision': None}
     def inspect(target, groups, current):
@@ -303,7 +429,12 @@ def editor():
         result = active()
         result['binding']['groups'] = copy.deepcopy(groups)
         return clean_bell_reply(result, target['name'])
+    def apply_account(target, groups, inspected, account, revision, current):
+        result = active()
+        result['binding'].update(groups=copy.deepcopy(groups), source_username=account['username'])
+        return clean_bell_reply(result, target['name'])
     window._source_api.inspect.side_effect = inspect
+    window._source_api.apply_account.side_effect = apply_account
     window._source_api.apply.side_effect = apply
     window._source_api.clear.return_value = {'binding': None, 'revision': None}
     return window
@@ -395,6 +526,191 @@ class PersonSourceEditorTests(unittest.TestCase):
             window._activate_person()
             window._source_api.apply.assert_not_called()
             self.assertEqual(window._runtime_binding, active()['binding'])
+
+    def not_found(self, window, result=None):
+        """A chosen pair whose reader list has no account matching the employee name."""
+        result = result or picked_inspection()
+        window._source_api.inspect.side_effect = None
+        window._source_api.inspect.return_value = result
+        self.choose_pair(window)
+        window._auto_start()
+        self.settle(window)
+        return result
+
+    def test_missing_or_ambiguous_name_offers_the_accounts_seen_in_the_groups(self):
+        ambiguous = inspection()
+        ambiguous['candidates'].append(dict(copy.deepcopy(ambiguous['candidates'][0]), user_id='222'))
+        for result in (picked_inspection(), ambiguous):
+            with self.subTest(result=result['candidates']):
+                window = editor()
+                self.not_found(window, result)
+                self.assertEqual(window._choice_inspection, result)
+                self.assertIsNone(window._inspection)
+                window._show_choice.assert_called_with(True)
+                window.choose_button.configure.assert_called_with(state='normal')
+                self.assertIn('เลือกบัญชีเอง', window.match_status.get())
+                self.assertEqual(window.feedback.get(), window.match_status.get())
+
+    def test_a_found_name_or_an_empty_group_offers_no_accounts(self):
+        window = editor()
+        self.choose_pair(window)
+        window._auto_start()
+        self.settle(window)
+        window._show_choice.assert_called_with(False)
+        window, empty = editor(), picked_inspection()
+        empty['candidates'] = []
+        self.not_found(window, empty)
+        window._show_choice.assert_called_with(False)
+        self.assertEqual(window.match_status.get(), str(PersonSourceError('person_not_found')))
+
+    def test_changing_a_group_withdraws_the_offered_accounts(self):
+        window = editor()
+        self.not_found(window)
+        window._set_group('activity', dict(GROUPS['activity'], id='-1003333333333'))
+        self.assertIsNone(window._choice_inspection)
+        window._show_choice.assert_called_with(False)
+
+    ROW = {'user_id': UID, 'username': PICKED, 'photo': None, 'activity': '09/12 11:08'}
+
+    def test_a_bound_account_is_never_replaced_by_another_one_unasked(self):
+        # Picked although its name does not match, or picked from several accounts whose names all match.
+        for username in (PICKED, 'TEST-ALPHA-SITE (20.00-08.00)'):
+            with self.subTest(username=username):
+                window = editor()
+                window._runtime_binding = dict(active()['binding'], telegram_user_id='222', source_username=username)
+                self.choose_pair(window)
+                window._auto_start()
+                self.settle(window)
+                window._source_api.apply.assert_not_called()
+                self.assertEqual(window._runtime_binding['telegram_user_id'], '222')
+                self.assertEqual(window._choice_inspection['candidates'], inspection()['candidates'])
+                window._show_choice.assert_called_with(True)
+                self.assertIn('เลือกบัญชีเอง', window.match_status.get())
+                self.assertNotIn('ไม่พบ', window.match_status.get())
+                self.assertEqual(window.feedback.get(), window.match_status.get())
+
+    def test_a_bound_account_found_by_name_still_changes_groups_by_itself(self):
+        for username in ('TEST-ALPHA-SITE', PICKED):  # Also a picked account that now carries the employee's name.
+            with self.subTest(username=username):
+                window = editor()
+                window._runtime_binding = dict(active()['binding'], source_username=username)
+                self.choose_pair(window)
+                window._auto_start()
+                self.settle(window)
+                window._source_api.apply.assert_called_once()
+
+    def test_picked_account_is_bound_only_after_confirmation(self):
+        window = editor()
+        window._revision = 'rev-0'
+        shown = self.not_found(window)
+        account = self.ROW
+        with patch('admin_groups_preview.messagebox.askyesno', return_value=False):
+            window._use_account(account)
+        window._source_api.apply_account.assert_not_called()
+        chosen = copy.deepcopy(window.groups)
+        with patch('admin_groups_preview.messagebox.askyesno', return_value=True) as ask:
+            window._use_account(account)
+        self.assertIn(TARGET['name'], ask.call_args.args[1])
+        self.assertIn(PICKED, ask.call_args.args[1])
+        window.choose_button.configure.assert_called_with(state='disabled')  # Until the server answers.
+        self.settle(window)
+        window._source_api.apply_account.assert_called_once_with(TARGET, chosen, shown, account, 'rev-0', ANY)
+        window._source_api.apply.assert_not_called()
+        self.assertEqual(window._runtime_binding['source_username'], PICKED)
+        self.assertIsNone(window._choice_inspection)
+        for text in (window.feedback.get(), window.match_status.get()):
+            self.assertIn(PICKED, text)
+            self.assertNotIn(UID, text)
+
+    def test_a_list_changed_during_the_confirmation_is_not_used(self):
+        window = editor()
+        self.not_found(window)
+        def changes_group(*_args, **_kwargs):
+            window._set_group('activity', dict(GROUPS['activity'], id='-1003333333333'))
+            return True
+        with patch('admin_groups_preview.messagebox.askyesno', side_effect=changes_group):
+            window._use_account(self.ROW)
+        window._source_api.apply_account.assert_not_called()
+
+    def test_a_pick_without_an_answer_needs_a_reload_and_nothing_else_changes_meanwhile(self):
+        window = editor()
+        self.not_found(window)
+        window._source_api.apply_account.side_effect = PersonSourceError('unavailable')
+        with patch('admin_groups_preview.messagebox.askyesno', return_value=True):
+            window._use_account(self.ROW)
+        self.assertFalse(window._set_group('activity', None))
+        self.settle(window)
+        self.assertFalse(window._runtime_loaded)
+        self.assertIsNone(window._choice_inspection)
+        current = window._source_api.apply_account.call_args.args[5]
+        self.assertTrue(current())
+        window._can_save = lambda: False  # The employee left: the running request must not reach Bell.
+        self.assertFalse(current())
+
+    def test_account_conflict_needs_a_reload_but_a_lost_account_or_busy_reader_does_not(self):
+        for code, loaded in (('account_conflict', False), ('account_changed', True), ('invalid_state', True)):
+            with self.subTest(code=code):
+                window = editor()
+                window._results.put((0, Mock(), None, PersonSourceError(code), True, 'apply'))
+                window._poll_results()
+                self.assertEqual(window._runtime_loaded, loaded)
+                self.assertEqual(window.match_status.get(), str(PersonSourceError(code)))
+
+    def test_a_bind_refused_because_another_admin_changed_this_person_asks_for_a_reload(self):
+        # The server has one answer for this and for an account that another name uses.
+        for people, reason in (({TARGET['name']: {'source_revision': 'rev-2'}}, 'revision_conflict'),
+                               ({TARGET['name']: {'source_revision': None}}, 'revision_conflict'),
+                               ({TARGET['name']: {'source_revision': 'rev-1'}}, 'account_conflict'),
+                               ({}, 'account_conflict')):
+            with self.subTest(people=people):
+                window = editor()
+                window._revision, window._room_people = 'rev-1', lambda: people
+                self.not_found(window)
+                window._source_api.apply_account.side_effect = PersonSourceError('account_conflict')
+                with patch('admin_groups_preview.messagebox.askyesno', return_value=True):
+                    window._use_account(self.ROW)
+                self.settle(window)
+                self.assertEqual(window.feedback.get(), str(PersonSourceError(reason)))
+                self.assertEqual(window._runtime_loaded, reason == 'account_conflict')  # Its list stays usable.
+
+    def test_group_search_replaces_the_list_and_a_failed_search_keeps_it(self):
+        window = editor()
+        self.not_found(window)
+        found = picked_inspection('Omega 2')
+        window._source_api.inspect.return_value = found
+        window._search_accounts('Omega')
+        self.settle(window)
+        window._source_api.inspect.assert_called_with(TARGET, window.groups, ANY, search='Omega')
+        self.assertEqual(window._choice_inspection, found)
+        self.assertEqual(window._picker_note, '')
+        window._search_accounts('Zeta')
+        self.settle(window)
+        self.assertIn('ไม่พบ', window._picker_note)
+        for code, words in (('invalid_state', 'กำลังอ่าน'), ('unavailable', 'ค้นบัญชีไม่สำเร็จ'),
+                            ('invalid_response', 'ค้นบัญชีไม่สำเร็จ')):
+            with self.subTest(code=code):
+                window._source_api.inspect.side_effect = PersonSourceError(code)
+                window._search_accounts('Omega')
+                self.settle(window)
+                self.assertEqual(window._choice_inspection, found)
+                self.assertIn(words, window._picker_note)
+                self.assertEqual(window.feedback.get(), window._picker_note)
+                window._show_choice.assert_called_with(True)
+        self.assertTrue(window._runtime_loaded)
+        window._source_api.apply.assert_not_called()
+        window._source_api.apply_account.assert_not_called()
+
+    def test_a_list_read_with_an_ended_login_is_withdrawn(self):
+        for code in ('session_invalid', 'invalid_token', 'login_required'):
+            with self.subTest(code=code):
+                window = editor()
+                self.not_found(window)
+                window._source_api.inspect.side_effect = PersonSourceError(code)
+                window._search_accounts('Omega')
+                self.settle(window)
+                self.assertIsNone(window._choice_inspection)
+                self.assertIn('QR', window.match_status.get())
+                window.retry_button.configure.assert_called_with(state='normal')
 
     def test_edit_during_inspection_discards_old_result_and_requeues_current_pair(self):
         window = editor()

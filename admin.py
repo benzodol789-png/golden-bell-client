@@ -450,7 +450,8 @@ def open_member_groups(sid, expected=None):
         from person_source_api import PersonSourceAPI
         source_api = PersonSourceAPI(lambda event, payload: sio.call(event, payload, timeout=110))
         return open_manager(root, admin_name=state.get("admin_name", ""), person=person,
-                            can_save=lambda target=person: target_is_current(state, target), source_api=source_api)
+                            can_save=lambda target=person: target_is_current(state, target), source_api=source_api,
+                            room_people=lambda: status_info["people"])
     except (OSError, ValueError) as exc:
         messagebox.showerror("เปิดการตั้งค่ากลุ่มไม่สำเร็จ", str(exc), parent=root)
 

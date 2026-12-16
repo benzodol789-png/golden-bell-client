@@ -7,9 +7,10 @@ import threading
 import tkinter as tk
 from tkinter import ttk, messagebox
 
+from admin_account_picker import AccountPicker, name_hit
 from admin_groups_store import DEPARTMENTS
 from theme import C
-from person_source_api import PersonSourceError, resolved_person
+from person_source_api import MAX_ACCOUNTS, PersonSourceError, account_rows, resolved_person
 
 PURPOSES = {"attendance": "เช็คชื่อรอบ 1–3", "activity": "กิจกรรม / กลับที่นั่ง"}
 ALL_PURPOSES = ("attendance", "activity", "idle")
@@ -56,7 +57,7 @@ def remember_telegram_catalog(root, payload):
             pass  # A rename refresh must never break the login that supplied it.
 
 
-def open_manager(root, admin_name="", store=None, person=None, can_save=None, source_api=None):
+def open_manager(root, admin_name="", store=None, person=None, can_save=None, source_api=None, room_people=dict):
     target = copy.deepcopy(person) if person else None
     if not isinstance(target, dict) or not target.get("name") or not target.get("identity"):
         raise ValueError("กรุณาเลือกพนักงานจากรายชื่อในห้องอีกครั้ง")
@@ -70,7 +71,7 @@ def open_manager(root, admin_name="", store=None, person=None, can_save=None, so
         return old
     if store is None:
         store = get_shared_store(root)
-    window = DepartmentManager(root, store, admin_name, target, can_save, source_api)
+    window = DepartmentManager(root, store, admin_name, target, can_save, source_api, room_people)
     _windows[key] = window
     def forget(event):
         if event.widget is window and _windows.get(key) is window:
@@ -81,17 +82,21 @@ def open_manager(root, admin_name="", store=None, person=None, can_save=None, so
 
 class DepartmentManager(tk.Toplevel):
     """All form changes and saves belong to exactly one selected person."""
-    def __init__(self, root, store, admin_name="", person=None, can_save=None, source_api=None):
+    def __init__(self, root, store, admin_name="", person=None, can_save=None, source_api=None, room_people=dict):
         super().__init__(root)
         self.store = store
         self._target = copy.deepcopy(person)
         self._can_save = can_save
         self._source_api = source_api
+        self._room_people = room_people  # The room's current {name: status}; bound people carry their user_id.
         self._runtime_loaded = False
         self._runtime_binding = None
         self._revision = None
         self._inspection = None
         self._resolved_person = None
+        self._choice_inspection = None
+        self._picker = None
+        self._picker_note = ""
         self._busy = False
         self._phase = None
         self._generation = 0
@@ -190,6 +195,7 @@ class DepartmentManager(tk.Toplevel):
         if self._source_api:
             self.retry_button = self._button(save_row, "ลองเชื่อมใหม่", self._retry_auto, primary=True)
             self.retry_button.pack(side="right")
+            self.choose_button = self._button(save_row, "เลือกบัญชีเอง", self._choose_account)  # Shown when offered.
             self.original_button = self._button(save_row, "กลับไปใช้แหล่งเดิม", self._return_original)
             self.original_button.pack(side="left")
             self.retry_button.configure(state="disabled")
@@ -376,7 +382,10 @@ class DepartmentManager(tk.Toplevel):
     def _clear_inspection(self):
         self._inspection = None
         self._resolved_person = None
+        self._choice_inspection = None
+        self._picker_note = ""
         if self._source_api:
+            self._close_picker()
             self.match_status.set("")
             self._refresh_controls()
 
@@ -390,12 +399,16 @@ class DepartmentManager(tk.Toplevel):
         editable = self._runtime_loaded and (not self._busy or self._phase == "inspect")
         for button in self._edit_buttons:
             button.configure(state="normal" if editable else "disabled")
+        offered = self._choices_ready() and bool(self._offered())
+        self._show_choice(offered)
+        self.choose_button.configure(state="normal" if offered and not self._busy else "disabled")
+        self._render_picker()
 
     def _start_operation(self, operation, success, message, may_change=False, phase="read"):
         if self._busy:
             return
         if not self._target_current():
-            self.feedback.set(str(PersonSourceError("stale_target")))
+            self._tell(str(PersonSourceError("stale_target")))
             return
         self._busy = True
         self._phase = phase
@@ -430,11 +443,19 @@ class DepartmentManager(tk.Toplevel):
                         self._refresh_controls()
                         continue
                     error = PersonSourceError("unverified")
-                if error:
+                if error and error.code == "account_conflict":
+                    listed = self._room_people().get(self.selected_name) or {}
+                    if listed.get("source_revision", self._revision) != self._revision:
+                        error = PersonSourceError("revision_conflict")  # Another admin changed this same person.
+                if error and self._keeps_list(error.code, phase):
+                    self._tell(str(PersonSourceError("search_failed") if phase == "search"
+                                   and error.code in {"unavailable", "invalid_response"} else error))
+                elif error:
                     self._clear_inspection()
                     safe_before_apply = {"person_not_found", "person_ambiguous", "unverified", "login_required",
                                          "group_unavailable", "evidence_missing", "session_invalid", "invalid_token",
-                                         "rate_limited", "service_busy", "client_update_required"}
+                                         "rate_limited", "service_busy", "client_update_required",
+                                         "invalid_state", "account_changed"}
                     if (may_change and error.code not in safe_before_apply) or error.code in {"stale_target", "revision_conflict"}:
                         self._runtime_loaded = False
                         self.active_status.set("ยังไม่ยืนยันการตั้งค่าปัจจุบัน · กรุณาโหลดใหม่")
@@ -532,13 +553,26 @@ class DepartmentManager(tk.Toplevel):
                               self._accept_inspection, "กำลังตรวจสิทธิ์เข้ากลุ่มและค้นหลักฐานของพนักงาน…", phase="inspect")
 
     def _accept_inspection(self, response):
+        bound, by_hand = self._runtime_binding, ""
         try:
             candidate = resolved_person(self._target["name"], response)
+            message = self._taken(candidate)
+            if message:
+                message += " ถ้าคนนี้ใช้บัญชีอื่น ให้กด ‘เลือกบัญชีเอง’"
+            elif bound and bound["telegram_user_id"] != candidate["user_id"]:
+                message = ("คนนี้ผูกกับอีกบัญชีอยู่แล้ว และพบบัญชีอื่นที่ชื่อตรงกันในกลุ่มที่เลือก จึงยังไม่เปลี่ยนให้ "
+                           "กด ‘เลือกบัญชีเอง’ เพื่อยืนยันบัญชีที่จะใช้")
         except PersonSourceError as error:
+            message, by_hand = str(error), " หรือกด ‘เลือกบัญชีเอง’ เพื่อเลือกจากบัญชีที่อยู่ในกลุ่ม"
+        if message:  # Nothing is bound without the admin, who may still pick an account by hand.
             self._clear_inspection()
-            self.match_status.set(str(error))
+            self._choice_inspection = copy.deepcopy(response)
+            if self._offered():
+                message += by_hand
+            self.match_status.set(message)
             self.match_label.configure(fg=C["red"])
-            self.feedback.set(str(error))
+            self.feedback.set(message)
+            self._refresh_controls()
             return
         self._inspection = copy.deepcopy(response)
         self._resolved_person = candidate
@@ -568,6 +602,113 @@ class DepartmentManager(tk.Toplevel):
         self._start_operation(lambda: self._source_api.apply(target, groups, inspection, user_id,
                                                            revision, current), accepted,
                               "กำลังเปิดใช้งานเฉพาะพนักงานคนนี้…", may_change=True, phase="apply")
+
+    def _offered(self):
+        """Accounts seen in the selected groups, kept only while the admin has to choose one."""
+        return (self._choice_inspection or {}).get("candidates") or []
+
+    def _taken(self, account):
+        """Why the account cannot be used: someone else in this room has it.
+
+        The server refuses that only for accounts bound through the same Telegram login.
+        """
+        bound, user_id = self._runtime_binding, account["user_id"]
+        if not self._target_current():
+            return ""  # The next request says so; the holder may be this person, back with the name typed another way.
+        if bound and bound["telegram_user_id"] == user_id:
+            return ""
+        for name, info in self._room_people().items():
+            if name != self.selected_name and info.get("user_id") == user_id:
+                return (f"บัญชี {account['username']} ใช้กับ {name} อยู่แล้ว ถ้าจะให้คนนี้ใช้แทน ให้คลิกขวาที่ {name} "
+                        "เลือก ‘จับคู่กลุ่ม Telegram’ แล้วกด ‘กลับไปใช้แหล่งเดิม’ ก่อน จากนั้นกลับมาเชื่อมอีกครั้ง")
+        return ""
+
+    def _keeps_list(self, code, phase):
+        """After an answer that changed nothing, the accounts already listed stay usable for another try."""
+        if phase == "search":
+            return code not in {"stale_target", "unverified", "login_required", "session_invalid", "invalid_token"}
+        return bool(self._offered()) and code in {"rate_limited", "invalid_state", "service_busy", "account_conflict"}
+
+    def _tell(self, text):
+        """The picker covers this window's footer, so it shows the same message."""
+        self._picker_note = text
+        self.feedback.set(text)
+        self._render_picker()
+
+    def _show_choice(self, offered):
+        if offered:
+            self.choose_button.pack(side="right", padx=(0, 10))
+        else:
+            self.choose_button.pack_forget()
+
+    def _choose_account(self):
+        if self._busy or not self._offered():
+            return
+        if self._picker is None or not self._picker.winfo_exists():
+            self._picker_note = ""
+            self._picker = AccountPicker(self, self.selected_name, self._use_account, self._search_accounts)
+        self._render_picker()
+        self._picker.lift()
+
+    def _render_picker(self):
+        if self._picker is not None and self._picker.winfo_exists():
+            self._picker.show(account_rows(self._choice_inspection), limited=len(self._offered()) >= MAX_ACCOUNTS,
+                              busy=self._busy, note=self.feedback.get() if self._busy else self._picker_note)
+
+    def _close_picker(self):
+        picker, self._picker = self._picker, None
+        if picker is not None and picker.winfo_exists():
+            picker.destroy()
+
+    def _search_accounts(self, text):
+        """Ask the reader again when its capped list may have left the wanted account out."""
+        if self._busy or not self._offered() or not self._choices_ready():
+            return
+        target, groups = copy.deepcopy(self._target), copy.deepcopy(self.groups)
+        generation = self._generation
+        current = lambda: self._target_current() and self._generation == generation
+        def accepted(response):
+            self._choice_inspection = copy.deepcopy(response)
+            found = any(name_hit(text, person["username"]) for person in response["candidates"])
+            self._picker_note = "" if found else (
+                "ค้นในกลุ่มแล้ว ไม่พบชื่อนี้ · ลองพิมพ์แค่ชื่อ ไม่ต้องใส่แผนก หรือให้พนักงานส่งรูปหรือกดบอทก่อน")
+            self.feedback.set(self._picker_note or "ค้นบัญชีในกลุ่มแล้ว · เลือกบัญชีของพนักงานคนนี้")
+        self._start_operation(lambda: self._source_api.inspect(target, groups, current, search=text), accepted,
+                              "กำลังค้นบัญชีในกลุ่มที่เลือก…", phase="search")
+
+    def _use_account(self, account, parent=None):
+        """Bind the account the admin picked; a hand-picked identity always needs a confirmation."""
+        inspection = self._choice_inspection
+        if self._busy or not self._offered() or not self._choices_ready():
+            return
+        username, taken = account["username"], self._taken(account)
+        if taken:
+            self._tell(taken)
+            return
+        if not messagebox.askyesno("ยืนยันบัญชี Telegram",
+                                   f"ใช้บัญชี Telegram นี้กับ {self.selected_name} หรือไม่?\n\n{username}\n"
+                                   f"ส่งรูปล่าสุด {account['photo'] or '–'} · กดบอทล่าสุด {account['activity'] or '–'}\n\n"
+                                   f"การเช็คชื่อและการเตือนของ {self.selected_name} จะอ่านจากบัญชีนี้ กรุณาตรวจให้ตรงคน",
+                                   parent=parent or self):
+            return
+        if self._busy or self._choice_inspection is not inspection or not self._choices_ready():
+            self.feedback.set(str(PersonSourceError("unverified")))  # The list changed while the question was open.
+            return
+        taken = self._taken(account)  # Another admin can have given it away while the question was open.
+        if taken:
+            self._tell(taken)
+            return
+        target, groups, revision = copy.deepcopy(self._target), copy.deepcopy(self.groups), self._revision
+        generation = self._generation
+        current = lambda: self._target_current() and self._generation == generation
+        def accepted(response):
+            self._accept_active(response)
+            self.feedback.set(f"เปิดใช้งานบัญชี {username} ให้ {self.selected_name} แล้ว · พนักงานคนอื่นไม่เปลี่ยน")
+            self.match_status.set(f"เชื่อม {self.selected_name} กับบัญชี {username} สำเร็จแล้ว")
+            self.match_label.configure(fg=C["green"])
+        self._start_operation(lambda: self._source_api.apply_account(target, groups, inspection, account,
+                                                                   revision, current), accepted,
+                              "กำลังเชื่อมบัญชีที่เลือกให้พนักงานคนนี้…", may_change=True, phase="apply")
 
     def _return_original(self):
         if self._busy or not self._runtime_loaded or not self._runtime_binding:
