@@ -116,7 +116,9 @@ class BoundActivityTests(unittest.TestCase):
         packet = {"alert_id": "binding-one:1234567890|2026-12-09|middle|2|1", "round": 2,
                   "timeout": 600, "deadline": WALL + 600, "away": False,
                   "waiting_for_return": False}
-        self.assertIsNone(gate.accept(packet, 100, WALL))
+        initial = gate.accept(packet, 100, WALL)
+        self.assertFalse(initial["reminder"])
+        self.assertEqual(initial["remaining"], 600)
         self.assertIsNone(gate.tick(519.999))
         self.assertEqual(gate.tick(520)["remaining"], 180)
 
@@ -186,8 +188,8 @@ class TestGroupPostTests(unittest.TestCase):
         self.assertFalse(gate.outdated(shown))
         self.assertFalse(gate.outdated(shown, "2026-12-09T01:05:00+00:00#200"))
         self.assertTrue(gate.outdated(shown, "2026-12-09T01:05:00+00:00#201"))
-        # Bell alerts the next post silently (a return window): the old popup is over.
-        self.assertIsNone(gate.accept(post_alert(201, 1, WALL + 660, generation=1), 160, WALL + 60))
+        # Returning to the next post opens its popup and retires the old popup.
+        self.assertIsNotNone(gate.accept(post_alert(201, 1, WALL + 660, generation=1), 160, WALL + 60))
         self.assertTrue(gate.outdated(shown))
         plain = {"alert_id": "1234567890:binding-one|2026-12-09|day|2|0", "round": 2, "timeout": 600,
                  "deadline": WALL + 700, "away": False, "waiting_for_return": False}

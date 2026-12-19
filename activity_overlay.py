@@ -278,67 +278,78 @@ class ActivityOverlay:
         if self.closed:
             return
         try:
-            if not self.transparency_ready:
-                self._hide()
-                return
             now = time.monotonic()
-            view = self._view(now)
+            view = self._view(now) if self.transparency_ready else None
             if view is None:
-                self._hide()
+                if self.visible:
+                    self._hide()
                 return
-            if not self.visible or self.last_layout_at is None or now - self.last_layout_at >= 1:
-                placement = self.native.placement(self.root)
-                if placement is None:
-                    if self.geometry is None:
-                        return
-                    geometry, scale = self.geometry, self.scale
-                else:
-                    work_area, scale = placement
-                    geometry = overlay_geometry(work_area, scale)
-                if scale != self.scale:
-                    self.heading.configure(height=round(23 * scale))
-                    self.detail.configure(height=round(18 * scale))
-                    self.scale = scale
-                    self.last_text = None
-                if geometry != self.geometry:
-                    for window in (self.background, self.window):
-                        window.geometry(f"{geometry[0]}x{geometry[1]}{geometry[2]:+d}{geometry[3]:+d}")
-                    self.counter.configure(height=max(1, min(round(64 * scale), geometry[1] - round(54 * scale))))
-                    self.geometry = geometry
-                    self.last_text = None
-                self.background.update_idletasks()
-                self.window.update_idletasks()
-                if not self.visible:
-                    if (not self.native.configure(self.background, alpha=ALPHA)
-                            or not self.native.configure(self.window, alpha=1.0, color_key=TRANSPARENT)):
-                        self._hide()
-                        return
-                for window in (self.background, self.window):
-                    if not self.visible:
-                        window.deiconify()
-                    if not self.native.show(window, geometry) and not self.visible:
-                        self._hide()
-                        return
-                self.visible, self.last_layout_at = True, now
-            remaining = view.get("remaining")
-            color = WARNING_COLOR if remaining is not None and remaining <= 90 else NORMAL_COLOR
-            real_remaining = view.get("real_remaining", remaining)
-            detail = ("รอเชื่อมต่อ · นับต่อ" if not view.get("connected", True) else
-                      "กำลังเทียบเวลา" if remaining is None else
-                      "เกินเวลาจริง" if real_remaining is not None and real_remaining < 0 else
-                      "ครบเวลาบนนาฬิกา" if remaining <= 0 else "เหลือเวลา")
-            text = (str(view.get("activity") or "กิจกรรม"), countdown_text(remaining), detail, color)
-            if text != self.last_text:
-                draw_caption(self.heading, text[0], "#DBE4F1", self.geometry[0], round(23 * self.scale),
-                             15, self.scale)
-                draw_segments(self.counter, text[1], text[3], self.geometry[0],
-                              max(1, min(round(64 * self.scale), self.geometry[1] - round(54 * self.scale))))
-                draw_caption(self.detail, text[2], "#B7C7DD", self.geometry[0], round(18 * self.scale),
-                             12, self.scale)
-                self.display_text = text[1]
-                self.last_text = text
+            if self._layout(now):
+                self._render(view)
         except (tk.TclError, OSError, AttributeError):
             self._hide()
+
+    def _layout(self, now):
+        """Refresh monitor/DPI placement once a second, preserving click-through."""
+        if self.visible and self.last_layout_at is not None and now - self.last_layout_at < 1:
+            return True
+        placement = self.native.placement(self.root)
+        if placement is None:
+            if self.geometry is None:
+                return False
+            geometry, scale = self.geometry, self.scale
+        else:
+            work_area, scale = placement
+            geometry = overlay_geometry(work_area, scale)
+        if scale != self.scale:
+            self.heading.configure(height=round(23 * scale))
+            self.detail.configure(height=round(18 * scale))
+            self.scale = scale
+            self.last_text = None
+        if geometry != self.geometry:
+            for window in (self.background, self.window):
+                window.geometry(f"{geometry[0]}x{geometry[1]}{geometry[2]:+d}{geometry[3]:+d}")
+            self.counter.configure(height=max(1, min(round(64 * scale), geometry[1] - round(54 * scale))))
+            self.geometry = geometry
+            self.last_text = None
+        self.background.update_idletasks()
+        self.window.update_idletasks()
+        if not self.visible:
+            if (not self.native.configure(self.background, alpha=ALPHA)
+                    or not self.native.configure(self.window, alpha=1.0, color_key=TRANSPARENT)):
+                self._hide()
+                return False
+        for window in (self.background, self.window):
+            if not self.visible:
+                window.deiconify()
+            if not self.native.show(window, geometry) and not self.visible:
+                self._hide()
+                return False
+        self.visible, self.last_layout_at = True, now
+        return True
+
+    def _render(self, view):
+        """Redraw each canvas only when its content or layout changes."""
+        remaining = view.get("remaining")
+        color = WARNING_COLOR if remaining is not None and remaining <= 90 else NORMAL_COLOR
+        real_remaining = view.get("real_remaining", remaining)
+        detail = ("รอเชื่อมต่อ · นับต่อ" if not view.get("connected", True) else
+                  "กำลังเทียบเวลา" if remaining is None else
+                  "เกินเวลาจริง" if real_remaining is not None and real_remaining < 0 else
+                  "ครบเวลาบนนาฬิกา" if remaining <= 0 else "เหลือเวลา")
+        text = (str(view.get("activity") or "กิจกรรม"), countdown_text(remaining), detail, color)
+        previous = self.last_text
+        if previous is None or text[0] != previous[0]:
+            draw_caption(self.heading, text[0], "#DBE4F1", self.geometry[0], round(23 * self.scale),
+                         15, self.scale)
+        if previous is None or (text[1], text[3]) != (previous[1], previous[3]):
+            draw_segments(self.counter, text[1], text[3], self.geometry[0],
+                          max(1, min(round(64 * self.scale), self.geometry[1] - round(54 * self.scale))))
+        if previous is None or text[2] != previous[2]:
+            draw_caption(self.detail, text[2], "#B7C7DD", self.geometry[0], round(18 * self.scale),
+                         12, self.scale)
+        self.display_text = text[1]
+        self.last_text = text
 
     def close(self):
         if self.closed:

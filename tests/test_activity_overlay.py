@@ -56,6 +56,47 @@ class ActivityOverlayTests(unittest.TestCase):
         self.native.configure.assert_any_call(self.background, alpha=0.20)
         self.native.configure.assert_any_call(self.window, alpha=1.0, color_key=activity_overlay.TRANSPARENT)
 
+    def test_idle_ticks_do_not_keep_hiding_windows(self):
+        self.model.active = False
+        for window in (self.background, self.window):
+            window.withdraw.reset_mock()
+        for _ in range(10):
+            self.hud.refresh()
+        for window in (self.background, self.window):
+            window.withdraw.assert_not_called()
+        self.model.active = True
+        self.hud.refresh()
+        self.model.active = False
+        self.hud.refresh()
+        self.hud.refresh()
+        for window in (self.background, self.window):
+            window.withdraw.assert_called_once()
+
+    def test_redraws_only_changed_content_and_repaints_after_resize(self):
+        with patch('activity_overlay.draw_caption') as caption, \
+                patch('activity_overlay.draw_segments') as segments:
+            self.hud.refresh()
+            self.assertEqual(caption.call_count, 2)
+            segments.assert_called_once()
+            caption.reset_mock()
+            segments.reset_mock()
+            self.now += 1
+            self.hud.refresh()
+            caption.assert_not_called()
+            segments.assert_called_once()
+            segments.reset_mock()
+            self.model.connected = False
+            self.hud.refresh()
+            self.assertEqual(caption.call_args.args[0], self.hud.detail)
+            caption.assert_called_once()
+            segments.assert_not_called()
+            caption.reset_mock()
+            self.now += 1
+            self.native.placement.return_value = ((0, 0, 1920, 1040), 1.5)
+            self.hud.refresh()
+            self.assertEqual(caption.call_count, 2)
+            segments.assert_called_once()
+
     def test_missing_malformed_or_failed_poll_keeps_latched_timer(self):
         self.hud.refresh()
         for index, value in enumerate((None, {}, {"active": True, "remaining": float("nan")},

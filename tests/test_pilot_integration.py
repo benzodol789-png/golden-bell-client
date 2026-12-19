@@ -11,12 +11,13 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from pilot_clock import SourceClock
-from pilot_timing import ActivityClock, AttendanceGate
+from pilot_timing import ActivityClock, AttendanceGate, source_timestamp
 
 
 WALL = datetime(2026, 12, 5, 13, tzinfo=timezone.utc).timestamp()
 SOURCE = Path(__file__).resolve().parents[1] / "student.py"
 HELPERS = {"pilot_save", "pilot_identity", "pilot_confirm_checkin", "pilot_member_status",
+           "pilot_complete_checkin", "pilot_update_activity", "pilot_resume_checkin", "pilot_apply_checkin_alert",
            "pilot_checkin_alert", "pilot_tick", "on_checkin_alert", "on_checkin_alert_clear",
            "on_break_warning", "on_break_warning_clear", "on_members_status", "disconnect",
            "enter_room_on_double_click", "clean_name", "entry_name"}
@@ -78,6 +79,7 @@ class PilotIntegrationTests(unittest.TestCase):
         root.after.side_effect = self.schedule
         self.ns = {
             "root": root, "time": self.time, "prefs": self.prefs,
+            "source_timestamp": source_timestamp,
             "state": {"name": "EMPLOYEE", "room": "Room A", "connected": True, "watchdog": True},
             "name_entry": Mock(), "pilot_clock": SourceClock(self.time.time, self.time.monotonic),
             "pilot_activity": ActivityClock(), "pilot_attendance": AttendanceGate(),
@@ -211,8 +213,7 @@ class PilotIntegrationTests(unittest.TestCase):
                     packet = alert(generation, WALL + 603.7, round=rnd,
                                    alert_id=f"EMPLOYEE|2026-12-05|night|{rnd}|{generation}")
                     self.checkin(packet)
-                    initial_count = int(generation == 0)
-                    self.assertEqual(self.ns["show_checkin_popup"].call_count, initial_count)
+                    self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
                     self.assertEqual(self.ns["pilot_attendance"].alert, packet)
                     # Identity restoration must receive the measured uncertainty,
                     # too; an immediate silent restart must retain this window.
@@ -223,37 +224,43 @@ class PilotIntegrationTests(unittest.TestCase):
                     self.assertEqual(self.ns["pilot_attendance"].monotonic_deadline, 702.8)
                     self.member(person("กลับที่นั่ง", -10, rounds), 202.8)
                     self.checkin(packet)
-                    self.assertEqual(self.ns["show_checkin_popup"].call_count, initial_count)
+                    self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
                     self.member(person("กลับที่นั่ง", -10, rounds), 522.799)
                     self.call("pilot_tick")
-                    self.assertEqual(self.ns["show_checkin_popup"].call_count, initial_count)
+                    self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
                     self.time.value = 522.8
                     self.call("pilot_tick")
-                    self.assertEqual(self.ns["show_checkin_popup"].call_count, initial_count + 1)
+                    self.assertEqual(self.ns["show_checkin_popup"].call_count, 2)
                     self.assertEqual(self.ns["show_checkin_popup"].call_args.args[0]["remaining"], 180)
                     rounds[rnd - 1] = "green"
                     self.member(person("กลับที่นั่ง", -10, rounds), 523)
                     self.assertIsNone(self.ns["pilot_attendance"].monotonic_deadline)
                     self.checkin(packet)
-                    self.assertEqual(self.ns["show_checkin_popup"].call_count, initial_count + 1)
+                    self.assertEqual(self.ns["show_checkin_popup"].call_count, 2)
 
-    def test_waiting_and_return_are_silent_until_seven_minutes(self):
+    def test_waiting_is_silent_then_return_pops_once_before_three_minute_reminder(self):
         self.member(person())
         self.checkin(alert(deadline=None, waiting_for_return=True, away=True))
         self.ns["show_checkin_popup"].assert_not_called()
         self.member(person("กลับที่นั่ง", 20), 120)
         self.checkin(alert(1, WALL + 620))
-        self.ns["show_checkin_popup"].assert_not_called()
+        self.ns["show_checkin_popup"].assert_called_once()
+        initial = self.ns["show_checkin_popup"].call_args.args[0]
+        self.assertFalse(initial["reminder"])
+        self.assertEqual(initial["remaining"], 600)
+        self.assertEqual(initial["monotonic_deadline"], 720)
+        self.checkin(alert(1, WALL + 620))
+        self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
         self.member(person("กลับที่นั่ง", 20), 539.999)
         self.call("pilot_tick")
-        self.ns["show_checkin_popup"].assert_not_called()
+        self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
         self.time.value = 540
         self.call("pilot_tick")
         popup = self.ns["show_checkin_popup"].call_args.args[0]
         self.assertTrue(popup["reminder"])
         self.assertEqual(popup["remaining"], 180)
         self.checkin(alert(1, WALL + 620, reminder=True, remaining=180))
-        self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
+        self.assertEqual(self.ns["show_checkin_popup"].call_count, 2)
 
     def test_checked_green_suppresses_inflight_initial_return_popup_and_reminder(self):
         self.member(person("กลับที่นั่ง", -10, rounds=["green", "gray", "gray"]))
@@ -280,7 +287,7 @@ class PilotIntegrationTests(unittest.TestCase):
             self.assertEqual(self.ns["pilot_state"]["info"]["username"], "EMPLOYEE")
         self.member(person("กลับที่นั่ง", -10), 520)
         self.call("pilot_tick")
-        self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
+        self.assertEqual(self.ns["show_checkin_popup"].call_count, 2)
 
     def test_green_after_return_stops_reminder_and_closes_existing_checkin_popup(self):
         self.member(person("กลับที่นั่ง", -10))
@@ -300,15 +307,25 @@ class PilotIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(self.ns["pilot_attendance"].monotonic_deadline)
         self.assertFalse(self.ns["pilot_attendance"].completed)
 
+    def test_standalone_clear_saves_confirmed_completion(self):
+        self.member(person("กลับที่นั่ง", -10))
+        self.checkin(alert(1))
+        self.ns["pilot_state"]["info"]["rounds"][0] = "green"
+        self.call("on_checkin_alert_clear", {"round": 1})
+        self.drain()
+        stored = self.prefs.data["pilot_timers"]["attendance"]
+        self.assertEqual(stored["completed"], [alert(1)["alert_id"].rsplit("|", 1)[0]])
+        self.assertIsNone(self.ns["pilot_attendance"].monotonic_deadline)
+
     def test_freshness_is_required_for_attendance_but_not_clock_continuity(self):
         self.member(person("กลับที่นั่ง", -10))
         self.checkin(alert(1))
         self.time.value = 520
         self.call("pilot_tick")
-        self.ns["show_checkin_popup"].assert_not_called()
+        self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
         self.member(person("กลับที่นั่ง", -10))
         self.call("pilot_tick")
-        self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
+        self.assertEqual(self.ns["show_checkin_popup"].call_count, 2)
 
     def test_away_transition_closes_checkin_popup_and_suppresses_local_reminder(self):
         self.member(person("กลับที่นั่ง", -10))
@@ -345,12 +362,16 @@ class PilotIntegrationTests(unittest.TestCase):
         self.drain()
         self.assertFalse(self.ns["pilot_activity"].view(100)["active"])
 
-    def test_local_persistence_restores_deadline_and_does_not_write_every_tick(self):
+    def test_unchanged_ticks_skip_snapshots_but_warning_is_saved_and_deadline_restores(self):
         self.member(person())
         count = len(self.prefs.writes)
-        for t in (101, 102, 103):
-            self.time.value = t
-            self.call("pilot_tick")
+        with patch.object(self.ns["pilot_activity"], "dump", wraps=self.ns["pilot_activity"].dump) as activity_dump, \
+                patch.object(self.ns["pilot_attendance"], "dump", wraps=self.ns["pilot_attendance"].dump) as attendance_dump:
+            for t in (101, 102, 103):
+                self.time.value = t
+                self.call("pilot_tick")
+            activity_dump.assert_not_called()
+            attendance_dump.assert_not_called()
         self.assertEqual(len(self.prefs.writes), count)
         self.ns["pilot_state"]["name"] = None
         self.ns["pilot_activity"] = ActivityClock()
@@ -358,6 +379,10 @@ class PilotIntegrationTests(unittest.TestCase):
         self.time.value = 120
         self.call("pilot_identity")
         self.assertEqual(self.ns["pilot_activity"].view(120)["remaining"], 335)
+        self.time.value = 365
+        self.call("pilot_tick")
+        self.assertEqual(self.prefs.data["pilot_timers"]["activity"]["warned"], ["near"])
+        self.assertEqual(len(self.prefs.writes), count + 1)
 
     def test_identity_change_never_loads_previous_person_timer(self):
         self.member(person())
@@ -406,6 +431,59 @@ class PilotIntegrationTests(unittest.TestCase):
         self.ns["close_popup"].assert_not_called()
         self.assertEqual(self.ns["pilot_activity"].scope, ("admin_telegram", "revision-one", "1234567890"))
 
+    def test_lobby_return_poll_releases_held_initial_once_for_both_sources(self):
+        for bound in (False, True):
+            with self.subTest(bound=bound):
+                self.setUp()
+                away = self.bound_person() if bound else person()
+                returned = {**away, "activity": "กลับที่นั่ง", "since": person("กลับที่นั่ง", 20)["since"]}
+                packet = (self.bound_alert(alert_id="revision-one:1234567890|2026-12-05|night|1|1",
+                                           deadline=WALL + 620) if bound else alert(1, WALL + 620))
+                self.member(away)
+                self.ns["state"]["room"] = None
+                self.time.value = 120
+                self.checkin(packet)
+                self.ns["show_checkin_popup"].assert_not_called()
+                self.time.value = 121
+                with patch.object(self.ns["pilot_attendance"], "dump", wraps=self.ns["pilot_attendance"].dump) as snapshots:
+                    self.call("pilot_member_status", returned, 121)
+                    snapshots.assert_called_once()
+                self.assertTrue(self.prefs.data["pilot_timers"]["attendance"]["initial_shown"])
+                self.ns["show_checkin_popup"].assert_called_once()
+                shown = self.ns["show_checkin_popup"].call_args.args[0]
+                self.assertEqual((shown["reminder"], shown["remaining"], shown["monotonic_deadline"]),
+                                 (False, 599, 720))
+                self.call("pilot_member_status", returned, 121)
+                self.checkin(packet)
+                self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
+
+    def test_held_return_waits_for_fresh_same_cycle_status_and_never_replays_checked_or_old_return(self):
+        cases = ({"attendance_available": False}, {"match": "source_unavailable"},
+                 {"rounds": ["green", "gray", "gray"]},
+                 {"since": person("กลับที่นั่ง", 21)["since"]},
+                 {"attendance_cycle": "2026-12-04T13:00:00+00:00"})
+        for extra in cases:
+            with self.subTest(extra=extra):
+                self.setUp()
+                self.member(self.bound_person())
+                packet = self.bound_alert(alert_id="revision-one:1234567890|2026-12-05|night|1|1",
+                                          deadline=WALL + 620)
+                self.time.value = 120
+                self.checkin(packet)
+                returned = self.bound_person(activity="กลับที่นั่ง", since=person("กลับที่นั่ง", 20)["since"])
+                self.member({**returned, **extra}, 122)
+                self.ns["show_checkin_popup"].assert_not_called()
+                if extra.get("attendance_available") is False or extra.get("match") == "source_unavailable":
+                    # A duplicate return becomes usable once attendance is fresh.
+                    self.member(returned, 123)
+                    self.ns["show_checkin_popup"].assert_called_once()
+                else:
+                    if "rounds" in extra:
+                        self.checkin(packet)
+                    self.member({**returned, **extra}, 123)
+                    self.call("pilot_tick")
+                    self.ns["show_checkin_popup"].assert_not_called()
+
     def test_attendance_only_binding_accepts_rounds_without_activity_and_exact_cycle_green_completes(self):
         self.member(self.bound_person(activity="", since=""))
         self.assertFalse(self.ns["pilot_activity"].view(100)["active"])
@@ -449,17 +527,17 @@ class PilotIntegrationTests(unittest.TestCase):
         self.call("pilot_tick")
         self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
 
-    def test_silent_newer_test_group_post_closes_the_older_popup(self):
+    def test_return_to_newer_test_group_post_replaces_the_older_popup(self):
         cycle, ident = "2026-12-05T13:00:00+00:00", "1234567890:revision-one@%012d|2026-12-05|night|1|%d"
         self.member(self.bound_person(activity="", since="", attendance_cycle=cycle + "#42"))
         self.checkin(self.bound_alert(alert_id=ident % (42, 0), attendance_cycle=cycle + "#42"))
         self.assertIsNotNone(self.ns["checkin_state"]["alert"])
-        # Post 44 arrives as a silent post-return window: post 42's popup is over.
+        # Returning to post 44 opens its popup and closes post 42's popup.
         self.time.value = 150
         self.checkin(self.bound_alert(alert_id=ident % (44, 1), attendance_cycle=cycle + "#44",
                                       deadline=WALL + 650))
-        self.assertIsNone(self.ns["checkin_state"]["alert"])
-        self.assertEqual(self.ns["show_checkin_popup"].call_count, 1)
+        self.assertEqual(self.ns["checkin_state"]["alert"]["alert_id"], ident % (44, 1))
+        self.assertEqual(self.ns["show_checkin_popup"].call_count, 2)
 
     def test_unavailable_same_binding_keeps_activity_clock_and_suppresses_attendance_freshness(self):
         self.member(self.bound_person())

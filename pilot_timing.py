@@ -261,7 +261,7 @@ def _alert_parts(identifier):
 
 
 class AttendanceGate:
-    """Suppress immediate return popups; preserve the server's fixed deadline."""
+    """Show each initial/return popup once; preserve the server's fixed deadline."""
     def __init__(self):
         self.reset()
 
@@ -342,9 +342,7 @@ class AttendanceGate:
             return None
         if self.monotonic_deadline - mono <= 180:
             return self.tick(mono)
-        # A nonzero generation is durable server evidence of a post-return window.
-        # Its ten minutes run silently until the seven-minute reminder boundary.
-        if parts[3] == 0 and not self.initial_shown:
+        if not self.initial_shown:
             return self._popup(mono, False)
         return None
 

@@ -171,10 +171,8 @@ class AttendanceGateTests(unittest.TestCase):
                     gate = AttendanceGate()
                     popup = gate.accept(packet, received, clock.now(received),
                                         clock_uncertainty=clock.uncertainty)
-                    if generation == 0:
-                        self.assertEqual(popup["remaining"], 600)
-                    else:
-                        self.assertIsNone(popup)
+                    self.assertEqual(popup["remaining"], 600)
+                    self.assertFalse(popup["reminder"])
                     self.assertEqual(gate.alert, original)
                     self.assertEqual(packet, original)
                     anchored = received + 600
@@ -221,7 +219,7 @@ class AttendanceGateTests(unittest.TestCase):
     def test_measured_uncertainty_reload_does_not_replay_completed_or_expired_window(self):
         gate = AttendanceGate()
         packet = alert(1, WALL + 601.8)
-        self.assertIsNone(gate.accept(packet, 100, WALL, clock_uncertainty=1.9))
+        self.assertEqual(gate.accept(packet, 100, WALL, clock_uncertainty=1.9)["remaining"], 600)
         stored = json.loads(json.dumps(gate.dump()))
         restored = AttendanceGate()
         self.assertTrue(restored.load(stored, 10, WALL, clock_uncertainty=1.9))
@@ -255,11 +253,8 @@ class AttendanceGateTests(unittest.TestCase):
                     self.assertGreater(packet["deadline"] - clock.now(received), 600.001)
                     gate = AttendanceGate()
                     popup = gate.accept(packet, received, clock.now(received))
-                    if generation == 0:
-                        self.assertEqual(popup["remaining"], 600)
-                        self.assertFalse(popup["reminder"])
-                    else:
-                        self.assertIsNone(popup)
+                    self.assertEqual(popup["remaining"], 600)
+                    self.assertFalse(popup["reminder"])
                     self.assertEqual(packet, original_packet)
                     self.assertEqual(gate.alert, original_packet)
                     anchored = received + 600
@@ -298,23 +293,31 @@ class AttendanceGateTests(unittest.TestCase):
         self.assertEqual(gate.tick(520)["remaining"], 180)
         self.assertIsNone(gate.tick(521))
 
-    def test_wait_and_return_start_silently_then_remind_exactly_after_seven_minutes(self):
+    def test_wait_is_silent_then_return_pops_and_reminds_after_seven_minutes(self):
         gate = AttendanceGate()
         waiting = alert(deadline=None, waiting_for_return=True, away=True)
         self.assertIsNone(gate.accept(waiting, 100, WALL))
         self.assertIsNone(gate.tick(800))
         returned = alert(1, WALL + 1500)
-        self.assertIsNone(gate.accept(returned, 1000, WALL + 900))
+        initial = gate.accept(returned, 1000, WALL + 900)
+        self.assertFalse(initial["reminder"])
+        self.assertEqual(initial["remaining"], 600)
         self.assertIsNone(gate.tick(1419.999))
         popup = gate.tick(1420)
         self.assertTrue(popup["reminder"])
         self.assertEqual(popup["remaining"], 180)
 
-    def test_after_restart_generation_alone_suppresses_immediate_return_popup(self):
+    def test_return_popup_is_once_across_replays_and_restart(self):
         gate = AttendanceGate()
-        self.assertIsNone(gate.accept(alert(1), 100, WALL))
-        self.assertIsNone(gate.tick(519))
-        self.assertTrue(gate.tick(520)["reminder"])
+        self.assertFalse(gate.accept(alert(1), 100, WALL)["reminder"])
+        self.assertIsNone(gate.accept(alert(1), 110, WALL + 10))
+        restored = AttendanceGate()
+        self.assertTrue(restored.load(json.loads(json.dumps(gate.dump())), 20, WALL + 30))
+        self.assertTrue(restored.initial_shown)
+        self.assertIsNone(restored.accept(alert(1), 21, WALL + 31))
+        self.assertIsNone(restored.tick(409.999))
+        self.assertTrue(restored.tick(410)["reminder"])
+        self.assertIsNone(restored.accept(alert(1, reminder=True), 411, WALL + 421))
 
     def test_duplicate_or_conflicting_deadline_cannot_extend_window(self):
         gate = AttendanceGate()

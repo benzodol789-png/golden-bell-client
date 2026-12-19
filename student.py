@@ -18,7 +18,7 @@ import tray     # 🖥️ ไอคอนถาด + เปิดเองตอ
 import updater  # 🔄 ระบบอัพเดทโปรแกรมจาก GitHub Releases
 import startup_policy  # วันหยุดข้ามเฉพาะการเปิดอัตโนมัติ ยังเปิดเองได้เสมอ
 from activity_overlay import ActivityOverlay
-from pilot_timing import ActivityClock, AttendanceGate
+from pilot_timing import ActivityClock, AttendanceGate, source_timestamp
 from pilot_clock import SourceClock
 from pilot_lobby_feed import read_person
 
@@ -1129,6 +1129,12 @@ def pilot_identity():
 
 
 def pilot_confirm_checkin():
+    pilot_complete_checkin()
+    pilot_save()
+
+
+def pilot_complete_checkin():
+    """Only fresh personal attendance may finish a pending round."""
     info = pilot_state["info"]
     if info.get("match") != "ok" or time.monotonic() - pilot_state["last_status"] > 60:
         return
@@ -1141,7 +1147,6 @@ def pilot_confirm_checkin():
             # กลุ่มทดสอบโพสต์รอบใหม่แล้ว ป้ายของโพสต์ก่อนหมดความหมาย ปิดและไม่เตือนซ้ำ
             close_checkin_popup(clear_alert=True)
         if superseded:
-            pilot_save()
             return
         if (not info.get("attendance_cycle")
                 or pending.get("attendance_cycle") != info.get("attendance_cycle")):
@@ -1151,11 +1156,10 @@ def pilot_confirm_checkin():
             pilot_attendance.complete(number)
             if (checkin_state.get("alert") or {}).get("round") == number:
                 close_checkin_popup(clear_alert=True)
-    pilot_save()
 
 
-def pilot_member_status(info, received):
-    pilot_identity()
+def pilot_update_activity(info, received):
+    """Accept the selected source and retire popups when its activity changes."""
     if pilot_activity.select_source(info):
         # This is an explicit server binding change, not a missing activity.
         # Manual administrator calls use a separate popup and remain untouched.
@@ -1176,6 +1180,26 @@ def pilot_member_status(info, received):
     if before != after.get("event_id"):
         close_break_popup()
         break_state["acked"] = None
+    return after
+
+
+def pilot_resume_checkin(info, received, activity):
+    """Lobby alerts can arrive before the poll that proves this same return."""
+    pending = pilot_attendance.alert
+    if (pending and pilot_attendance.parts[3] > 0 and not activity["active"]
+            and not pilot_attendance.initial_shown and not pilot_attendance.reminder_shown
+            and pilot_attendance.monotonic_deadline is not None
+            and info.get("activity") == "กลับที่นั่ง"
+            and source_timestamp(info.get("since")) == pilot_activity.watermark > 0
+            and pilot_activity.watermark <= pending["deadline"] - 600
+            and (info.get("status_source") != "admin_telegram"
+                 or pending.get("attendance_cycle") == info.get("attendance_cycle"))):
+        pilot_apply_checkin_alert({**pending, "away": False}, received)
+
+
+def pilot_member_status(info, received):
+    pilot_identity()
+    activity = pilot_update_activity(info, received)
     scope = pilot_activity.source_scope(info)
     bound = bool(scope and scope[0] == "admin_telegram")
     same_person = (bound and scope == pilot_activity.scope) or (
@@ -1186,7 +1210,8 @@ def pilot_member_status(info, received):
             and scope is not None and scope == pilot_activity.scope
             and (not bound or info.get("attendance_available") is True)):
         pilot_state.update(info=info, last_status=received)
-        pilot_confirm_checkin()
+        pilot_complete_checkin()
+        pilot_resume_checkin(info, received, activity)
     elif bound and scope == pilot_activity.scope:
         # Preserve the known activity deadline during a feed outage, but do not
         # trigger attendance reminders from stale/unavailable attendance results.
@@ -1196,6 +1221,12 @@ def pilot_member_status(info, received):
 
 def pilot_checkin_alert(data, received):
     pilot_identity()
+    pilot_apply_checkin_alert(data, received)
+    pilot_save()
+
+
+def pilot_apply_checkin_alert(data, received):
+    """Validate and show a server alert; the event handler saves the final state."""
     scope = pilot_activity.source_scope(data)
     if scope is None or (pilot_activity.scope is not None and scope != pilot_activity.scope):
         return
@@ -1210,25 +1241,27 @@ def pilot_checkin_alert(data, received):
                                     clock_uncertainty=pilot_clock.uncertainty)
     if pilot_attendance.outdated(checkin_state.get("alert")):
         close_checkin_popup(clear_alert=True)  # โพสต์ทดสอบใหม่มาแล้ว ป้ายโพสต์เก่าจบ
-    pilot_confirm_checkin()
+    pilot_complete_checkin()
     if data.get("waiting_for_return"):
         close_checkin_popup(clear_alert=True)
     elif alert and pilot_attendance.monotonic_deadline is not None:
         show_checkin_popup(alert)
-    pilot_save()
 
 
 def pilot_tick():
+    now = time.monotonic()
     pilot_activity.set_connected(state.get("connected", False))
-    warning = pilot_activity.warning_due(time.monotonic())
+    warning = pilot_activity.warning_due(now)
     if warning:
         show_break_popup(warning)
     # Keep counting across outages, but do not claim an unchecked round from stale data.
-    if state.get("connected") and time.monotonic() - pilot_state["last_status"] <= 60:
-        alert = pilot_attendance.tick(mono=time.monotonic())
+    alert = None
+    if state.get("connected") and now - pilot_state["last_status"] <= 60:
+        alert = pilot_attendance.tick(mono=now)
         if alert:
             show_checkin_popup(alert)
-    pilot_save()
+    if warning or alert:
+        pilot_save()
     pilot_lobby_poll()
     pilot_state["timer"] = root.after(200, pilot_tick)
 
