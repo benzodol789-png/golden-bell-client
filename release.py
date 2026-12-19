@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import zipfile
 
 sys.stdout.reconfigure(encoding="utf-8")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -35,6 +36,13 @@ for thai, ascii_name in pairs:
     dst = os.path.join(OUT, ascii_name)
     shutil.copyfile(os.path.join(OUT, thai), dst)
     uploads.append(dst)
+
+bundle = os.path.join(OUT, "golden-bell.zip")
+with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
+    for path in uploads:
+        archive.write(path, os.path.basename(path))
+    archive.writestr("server.txt", "https://goldenbell.jed89.com\n")
+uploads.append(bundle)
 
 print(f"📤 สร้าง GitHub Release {tag} ...")
 subprocess.run(["gh", "release", "create", tag, *uploads,

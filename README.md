@@ -6,6 +6,13 @@
 - `student.py` — โปรแกรมพนักงาน: เข้าห้อง รอเรียก กดยืนยันเช็คชื่อ สถิติของตัวเอง ป้ายเตือน
 - `updater.py` — อัปเดตตัวเองจาก GitHub Releases (ตรวจตอนเปิดและทุก 30 นาที)
 
+## ดาวน์โหลดรุ่นล่าสุด
+
+- [ชุดแอดมิน + พนักงาน (ZIP)](https://github.com/benzodol789-png/golden-bell-client/releases/latest/download/golden-bell.zip) — แตกไฟล์ก่อนใช้งาน
+- [โปรแกรมพนักงานอย่างเดียว (EXE)](https://github.com/benzodol789-png/golden-bell-client/releases/latest/download/golden-bell-employee.exe)
+
+ลิงก์เดิมใช้ได้กับรุ่นใหม่ทุกครั้ง
+
 ## เอกสาร
 
 | | |
